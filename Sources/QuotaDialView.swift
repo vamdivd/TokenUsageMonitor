@@ -5,7 +5,7 @@ struct DialPalette {
     let dark: Bool
 
     func color(_ pool: QuotaPool, _ reading: QuotaDial.Reading?) -> Color {
-        guard let reading else { return .secondary }
+        guard let reading, reading.age == .fresh else { return .secondary }
         if reading.remaining <= 10 {
             return dark ? Color(red: 1, green: 0.42, blue: 0.41) : Color(red: 0.79, green: 0.14, blue: 0.15)
         }
@@ -111,10 +111,10 @@ private struct DialFace: View {
                     let ink: Color = colors.dark ? .white : .black
                     let track = ink.opacity(contrast == .increased ? 0.2 : 0.095)
                     arc(start, span, 1, 0.45, 0.074, .color(track))
-                    guard let reading else { continue }
+                    guard let reading, reading.age != .expired else { continue }
                     let color = colors.color(dial.id, reading)
                     var end = color
-                    if colors.dark && reading.remaining > 20 {
+                    if colors.dark && reading.remaining > 20 && reading.age == .fresh {
                         switch dial.id {
                         case .codex: end = upper ? .mint : Color(red: 0.46, green: 0.94, blue: 0.37)
                         case .gemini: end = upper ? Color(red: 0.45, green: 0.58, blue: 1) : .mint
@@ -151,7 +151,9 @@ struct QuotaDialView: View {
     let dial: QuotaDial
     let pools: [QuotaPool]
     let horizontal: Bool
-    @Binding var selected: QuotaPool
+    @Binding var selected: QuotaPool?
+    @Binding var hover: QuotaSlot?
+    let focus: FocusState<QuotaSlot?>.Binding
     let open: (RateLimitWindowInfo) -> Void
     @Environment(\.colorScheme) private var scheme
     private var colors: DialPalette { DialPalette(dark: scheme == .dark) }
@@ -208,9 +210,14 @@ struct QuotaDialView: View {
             Text(["", "unknown", "未知"].contains(plan.lowercased()) ? "OpenAI" : plan.capitalized)
         } else if pools.count > 1 {
             Menu {
+                Button { selected = nil } label: {
+                    if selected == nil { Label("自动关注", systemImage: "checkmark") }
+                    else { Text("自动关注") }
+                }
+                Divider()
                 ForEach(pools) { pool in
                     Button { selected = pool } label: {
-                        if dial.id == pool {
+                        if selected == pool {
                             Label(pool.name, systemImage: "checkmark")
                         } else {
                             Text(pool.name)
@@ -226,22 +233,25 @@ struct QuotaDialView: View {
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("Antigravity 额度池，当前为\(dial.id.name)")
-            .help("切换 Gemini 与 Claude & GPT 的独立额度")
+            .help("自动关注剩余最紧张的额度池，或手动选择 Gemini 与 Claude & GPT")
         } else {
             Text(dial.id.name)
         }
     }
 
     private func line(_ period: QuotaPeriod, _ value: QuotaDial.Reading?) -> some View {
+        let slot = QuotaSlot(pool: dial.id, period: period)
         let tint = colors.color(dial.id, value)
         let reset = value?.reset.map { Formatters.dateTimeShort.string(from: $0) }
         let status = reset.map { "重置时间 \($0)" } ?? (value?.countdown == "待用" ? "满额待用" : "重置时间未知")
-        let summary = value.map { "剩余 \($0.label)，\(status)" } ?? "暂无额度读数"
+        let summary = value.map {
+            $0.age == .fresh ? "剩余 \($0.label)，\(status)" : "等待更新，上次读数 \($0.stamp)"
+        } ?? "暂无额度读数"
         return Button {
             if let value { open(value.window) }
         } label: {
             HStack(spacing: 4) {
-                Text(period == .fiveHours ? "5h" : "7d")
+                Text(period.tag)
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .frame(width: 30, height: 19)
                     .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .circular))
@@ -251,7 +261,7 @@ struct QuotaDialView: View {
                     .foregroundStyle(tint)
                     .frame(width: 43)
                 Rectangle().fill(.primary.opacity(0.13)).frame(width: 1, height: 13)
-                Text(value?.countdown ?? "—")
+                Text(value?.countdown ?? "暂无读数")
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary.opacity(0.8))
                     .frame(width: 56, alignment: .leading)
@@ -262,8 +272,12 @@ struct QuotaDialView: View {
             .opacity(value == nil ? 0.54 : 1)
         }
         .buttonStyle(NavigationRowStyle())
+        .focused(focus, equals: slot)
         .disabled(value == nil)
-        .help("\(dial.id.name) · \(period.name) · \(summary)" + (value == nil ? "" : "\n查看额度历史"))
+        .onHover { inside in
+            if inside { hover = slot }
+            else if hover == slot { hover = nil }
+        }
         .accessibilityLabel("\(dial.id.name)，\(period.name)，\(summary)")
     }
 }

@@ -256,12 +256,21 @@ struct SidebarView: View {
                                 Button {
                                     store.showQuota(group.pool, window: item.value)
                                 } label: {
-                                    sidebarMicroWindowBar(window: item.value, qe: item.estimate, baseColor: group.pool.tint)
-                                        .frame(height: 18)
+                                    if item.age() == .fresh {
+                                        sidebarMicroWindowBar(window: item.value, qe: item.estimate, baseColor: group.pool.tint)
+                                            .frame(height: 18)
+                                            .accessibilityLabel("\(group.pool.name)，\(item.value.limitTitle)，已用 \(Formatters.percent(item.value.usedPercent))")
+                                    } else {
+                                        HStack {
+                                            Text(item.value.shortWindowLabel)
+                                            Spacer()
+                                            Text("等待更新")
+                                        }
+                                        .font(.caption).foregroundStyle(muted).frame(height: 18)
+                                    }
                                 }
                                 .buttonStyle(NavigationRowStyle())
-                                .accessibilityLabel("\(group.pool.name)，\(item.value.limitTitle)，已用 \(Formatters.percent(item.value.effectiveUsedPercent()))")
-                                .help("\(item.value.shortCountdownText()) · 查看额度历史")
+                                .help("最后读数 \(item.lastRead) · 查看额度历史")
                             }
                         }
                     }

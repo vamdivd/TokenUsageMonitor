@@ -94,7 +94,11 @@ struct CurrentQuotas: View {
 
                         ForEach(group.windows) { window in
                             if window.id != group.windows.first?.id { Divider().frame(height: 56).padding(.top, 10) }
-                            windowView(window, pool: group.pool)
+                            if window.age() == .fresh {
+                                windowView(window, pool: group.pool)
+                            } else {
+                                QuotaWaitingRow(store: store, item: window, pool: group.pool, compact: false)
+                            }
                         }
                     }
                 }
@@ -216,9 +220,6 @@ struct CurrentQuotas: View {
                 LabeledContent("最后采样", value: Formatters.dateTimeShort.string(from: cycle.lastObserved))
             }
             if let reset { LabeledContent("重置时间", value: reset) }
-            if let pace = item.value.weeklyPace() {
-                Text(pace.summaryText).foregroundStyle(Palette.pace(pace.level)).fixedSize(horizontal: false, vertical: true)
-            }
         }
         .font(.callout).monospacedDigit().padding(.horizontal, 10)
     }
@@ -227,5 +228,28 @@ struct CurrentQuotas: View {
         let note = pct.map { " · \(Formatters.percent($0))" } ?? ""
         return LabeledContent(label, value: (approximate ? "≈" : "") + Formatters.tokens(amount) + note)
             .help("\(Formatters.integer(Int(amount))) Token")
+    }
+}
+
+struct QuotaWaitingRow: View {
+    @ObservedObject var store: UsageStore
+    let item: QuotaGroup.Window
+    let pool: QuotaPool
+    let compact: Bool
+
+    var body: some View {
+        Button {
+            store.showQuota(pool, window: item.value, openWindow: compact)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(item.value.limitTitle + " · 等待更新", systemImage: "clock")
+                    .font(.callout.weight(.medium))
+                Text("上次读数 " + item.lastRead).font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 6).padding(.vertical, compact ? 3 : 12)
+        }
+        .buttonStyle(NavigationRowStyle())
+        .help("查看\(pool.name)额度历史")
     }
 }

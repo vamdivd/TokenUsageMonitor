@@ -1048,8 +1048,10 @@ final class UsageCollectorEngine: @unchecked Sendable {
             guard pLast != nil || sLast != nil else { return nil }
             let obs = max(pLast?.timestamp ?? .distantPast, sLast?.timestamp ?? .distantPast)
             let plan = pLast?.planType ?? sLast?.planType ?? "Pro"
-            let pWin = pLast.map { RateLimitWindowInfo(usedPercent: $0.usedPercent, windowMinutes: $0.windowMinutes, resetsAt: $0.resetsAt) }
-            let sWin = sLast.map { RateLimitWindowInfo(usedPercent: $0.usedPercent, windowMinutes: $0.windowMinutes, resetsAt: $0.resetsAt) }
+            let pWin = pLast.map { RateLimitWindowInfo(usedPercent: $0.usedPercent, windowMinutes: $0.windowMinutes,
+                                                  resetsAt: $0.resetsAt, observedAt: $0.timestamp) }
+            let sWin = sLast.map { RateLimitWindowInfo(usedPercent: $0.usedPercent, windowMinutes: $0.windowMinutes,
+                                                  resetsAt: $0.resetsAt, observedAt: $0.timestamp) }
             return RateLimitSnapshot(observedAt: obs, planType: plan, limitName: limitName, primary: pWin, secondary: sWin)
         }
         let gSnap = reconstruct(pId: "gemini-5h", sId: "gemini-weekly", limitName: "Gemini Models")
@@ -1639,14 +1641,16 @@ final class UsageCollectorEngine: @unchecked Sendable {
             let pWin = RateLimitWindowInfo(
                 usedPercent: srl.usedPercent,
                 windowMinutes: srl.windowMinutes,
-                resetsAt: srl.resetsAtEpoch.map { Date(timeIntervalSince1970: $0) }
+                resetsAt: srl.resetsAtEpoch.map { Date(timeIntervalSince1970: $0) },
+                observedAt: srl.primaryObservedAtEpoch.map { Date(timeIntervalSince1970: $0) }
             )
             var sWin: RateLimitWindowInfo?
             if let sPct = srl.secondaryUsedPercent, let sMin = srl.secondaryWindowMinutes, sMin > 0 {
                 sWin = RateLimitWindowInfo(
                     usedPercent: sPct,
                     windowMinutes: sMin,
-                    resetsAt: srl.secondaryResetsAtEpoch.map { Date(timeIntervalSince1970: $0) }
+                    resetsAt: srl.secondaryResetsAtEpoch.map { Date(timeIntervalSince1970: $0) },
+                    observedAt: srl.secondaryObservedAtEpoch.map { Date(timeIntervalSince1970: $0) }
                 )
             }
             return RateLimitSnapshot(

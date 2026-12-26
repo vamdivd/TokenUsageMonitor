@@ -258,7 +258,9 @@ struct ProgressSignal: Identifiable {
 
     static func active(in history: [QuotaCycle], threshold: Int, now: Date = Date()) -> [Self] {
         history.compactMap { cycle in
-            guard cycle.start <= now, cycle.end > now, !cycle.endedEarly else { return nil }
+            guard cycle.start <= now, cycle.end > now, !cycle.endedEarly,
+                  let last = cycle.progress?.lastTime,
+                  (0...ReadingAge.limit).contains(now.timeIntervalSince(last)) else { return nil }
             return ProgressComparison(cycle: cycle, history: history).signal(threshold: threshold)
         }
     }
@@ -267,7 +269,7 @@ struct ProgressSignal: Identifiable {
     /// Ignore reset jitter and any older history encountered during a rescan.
     func shouldNotify(lastReset: Double?, now: Date = Date()) -> Bool {
         guard cycle.start <= now, now < cycle.end, let progress = cycle.progress,
-              now.timeIntervalSince(progress.lastTime) <= 3600 else { return false }
+              (0...ReadingAge.limit).contains(now.timeIntervalSince(progress.lastTime)) else { return false }
         return lastReset.map { cycle.reset.timeIntervalSince1970 > $0 + 60 } ?? true
     }
 }

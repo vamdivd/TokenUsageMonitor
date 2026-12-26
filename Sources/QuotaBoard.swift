@@ -5,40 +5,177 @@ struct QuotaBoard: View {
     @ObservedObject var store: UsageStore
     var compact = false
 
+    var inspection: QuotaSlot?
+    @ViewState private var hover: QuotaSlot?
+    @ViewState private var preview: QuotaSlot?
+    @FocusState private var focus: QuotaSlot?
+
     var body: some View {
         TimelineView(.everyMinute) { _ in
             let now = Date()
             let groups = store.quotaGroups
             let dials = QuotaDial.visible(groups, selecting: store.boardGooglePool, now: now)
-            let pools = groups.map(\.pool).filter { $0 != .codex }
-            let cards = HStack(spacing: 10) {
-                ForEach(dials) { dial in
-                    QuotaDialView(dial: dial, pools: pools, horizontal: compact && dials.count == 1,
-                                  selected: $store.boardGooglePool) { window in
-                        store.showQuota(dial.id, window: window, openWindow: compact)
+            let statuses = QuotaStatus.prioritized(groups: groups, traces: store.quotaTraces, now: now)
+            if !dials.isEmpty {
+                VStack(spacing: 9) {
+                    panels(dials, groups: groups, statuses: statuses, now: now)
+                    if store.paceNotificationsEnabled {
+                        ForEach(statuses.filter(\.fast)) { status in
+                            paceNotice(status)
+                        }
                     }
                 }
             }
-            let calendar = ResetCalendar(dials: dials, month: QuotaResetMonth(now: now, dials: dials)) { dial in
+        }
+        .onDisappear { hover = nil; preview = nil; focus = nil }
+        .task(id: hover) {
+            guard let hover else { preview = nil; return }
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            preview = hover
+        }
+    }
+
+    @ViewBuilder private func panels(_ dials: [QuotaDial], groups: [QuotaGroup],
+                                     statuses: [QuotaStatus], now: Date) -> some View {
+        let pools = groups.map(\.pool).filter { $0 != .codex }
+        let cards = HStack(spacing: 10) {
+            ForEach(dials) { dial in
+                QuotaDialView(dial: dial, pools: pools, horizontal: compact && dials.count == 1,
+                              selected: $store.preferredGooglePool, hover: $hover, focus: $focus) { window in
+                    store.showQuota(dial.id, window: window, openWindow: compact)
+                }
+            }
+        }
+        let visible = statuses.filter { status in dials.contains { $0.id == status.id.pool } }
+        let slot = inspection ?? preview ?? focus
+        let panel = QuotaPanel(store: store, compact: compact, dials: dials, statuses: visible,
+                               month: QuotaResetMonth(now: now, dials: dials), inspection: slot)
+        if compact {
+            VStack(spacing: 10) {
+                cards.fixedSize(horizontal: false, vertical: true)
+                panel
+            }
+        } else {
+            HStack(spacing: 10) {
+                cards.frame(minWidth: dials.count > 1 ? 354 : 174, maxWidth: .infinity)
+                panel.frame(minWidth: 270, maxWidth: .infinity)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func paceNotice(_ status: QuotaStatus) -> some View {
+        let viewing = store.selectedTrend?.period == status.id.period &&
+            (status.id.pool == .codex ? store.selectedTrend?.pool == .codex :
+                (store.selectedTrend?.pool != .codex && store.boardGooglePool == status.id.pool))
+        return Button {
+            if viewing { store.selectedTrend = nil }
+            else { store.showTrend(status.id) }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "gauge.with.dots.needle.67percent").foregroundStyle(.orange)
+                Text(status.id.name + " 消耗偏快").fontWeight(.semibold)
+                Spacer(minLength: 1)
+                Text(viewing ? (status.reading.paceText ?? status.outcome) : status.outcome).foregroundStyle(.secondary)
+                Image(systemName: viewing ? "calendar" : "chart.xyaxis.line").foregroundStyle(.secondary)
+            }
+            .font(.callout).lineLimit(1).minimumScaleFactor(0.8)
+            .padding(.horizontal, 11).padding(.vertical, 8)
+            .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(NavigationRowStyle())
+        .help(viewing ? "返回重置日历" : (status.reading.paceText ?? "") + "。按近期速度估算，点按查看趋势。")
+    }
+}
+
+private struct QuotaPanel: View {
+    @ObservedObject var store: UsageStore
+    let compact: Bool
+    let dials: [QuotaDial]
+    let statuses: [QuotaStatus]
+    let month: QuotaResetMonth
+    let inspection: QuotaSlot?
+
+    private var selected: QuotaSlot? {
+        guard let slot = store.selectedTrend else { return nil }
+        // Follow the active Antigravity group when the user switches it on the dial.
+        let pool = dials.first { ($0.id == .codex) == (slot.pool == .codex) }?.id
+        return pool.map { QuotaSlot(pool: $0, period: slot.period) } ?? statuses.first?.id
+    }
+
+    var body: some View {
+        let slot = selected
+        let inspecting = statuses.first(where: { $0.id == inspection })
+        VStack(spacing: 9) {
+            HStack(spacing: 5) {
+                if let slot {
+                    selectors(slot)
+                } else {
+                    Text(month.title).font(.system(size: 15, weight: .bold, design: .rounded))
+                    ViewThatFits(in: .horizontal) {
+                        Text("周重置").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).fixedSize()
+                        Color.clear.frame(width: 0)
+                    }
+                }
+                Spacer(minLength: 0)
+                Picker("额度视图", selection: Binding(get: { slot != nil }, set: { on in
+                    store.selectedTrend = on ? statuses.first?.id : nil
+                })) {
+                    Text("日历").tag(false)
+                    Text("趋势").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+            }
+            .lineLimit(1).padding(.horizontal, 5).frame(height: 22)
+            ResetCalendar(dials: dials, month: month) { dial in
                 if let weekly = dial.weekly {
                     store.showQuota(dial.id, window: weekly.window, openWindow: compact)
                 }
             }
-            if !dials.isEmpty {
-                if compact {
-                    VStack(spacing: 10) {
-                        cards.fixedSize(horizontal: false, vertical: true)
-                        calendar
-                    }
-                } else {
-                    HStack(spacing: 10) {
-                        cards.frame(minWidth: dials.count > 1 ? 354 : 174, maxWidth: .infinity)
-                        calendar.frame(minWidth: 270, maxWidth: .infinity)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: 174)
+            .opacity(slot == nil ? 1 : 0)
+            .disabled(slot != nil)
+            .accessibilityHidden(slot != nil)
+            .overlay {
+                if let slot {
+                    QuotaTrendView(slot: slot, status: statuses.first { $0.id == slot })
+                        .id(slot)
                 }
             }
         }
+        .opacity(inspecting == nil ? 1 : 0)
+        .accessibilityHidden(inspecting != nil)
+        .overlay {
+            if let status = inspecting {
+                QuotaInspection(status: status, cycle: QuotaHistory.current(
+                    in: store.quotaCycles, pool: status.id.pool, window: status.reading.window))
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .modifier(QuotaGlass(tint: nil))
+    }
+
+    @ViewBuilder private func selectors(_ slot: QuotaSlot) -> some View {
+        Menu {
+            ForEach(dials) { dial in
+                Button(dial.id.name) {
+                    store.showTrend(QuotaSlot(pool: dial.id, period: slot.period))
+                }
+            }
+        } label: {
+            Text(slot.pool.name).font(.system(size: slot.pool == .partner ? 11.5 : 13, weight: .semibold))
+                .foregroundStyle(slot.pool.tint)
+        }
+        .menuStyle(.borderlessButton).fixedSize().disabled(dials.count < 2)
+        .accessibilityLabel("选择额度池，当前为" + slot.pool.name)
+        Picker("周期", selection: Binding(get: { slot.period }, set: { period in
+            store.showTrend(QuotaSlot(pool: slot.pool, period: period))
+        })) {
+            Text("5h").tag(QuotaPeriod.fiveHours)
+            Text("7d").tag(QuotaPeriod.weekly)
+        }
+        .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
     }
 }
 
@@ -49,13 +186,6 @@ private struct ResetCalendar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text(month.title).font(.system(size: 15, weight: .bold, design: .rounded))
-                Spacer()
-                Text("每周重置").font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 6).padding(.bottom, 9)
             HStack(spacing: 0) {
                 ForEach(["一", "二", "三", "四", "五", "六", "日"], id: \.self) { label in
                     Text(label).font(.system(size: 11.5, weight: .medium))
@@ -87,14 +217,12 @@ private struct ResetCalendar: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 6).padding(.top, 9)
         }
-        .padding(.horizontal, 10).padding(.vertical, 12)
         .frame(maxWidth: .infinity)
-        .modifier(QuotaGlass(tint: nil))
     }
 
     private func caption(_ dial: QuotaDial) -> String {
         guard let date = dial.weekly?.reset else {
-            return dial.weekly?.countdown == "待用" ? "待用" : "—"
+            return dial.weekly?.countdown ?? "—"
         }
         return Formatters.monthDayShort.string(from: date) + " " + Formatters.timeOnly.string(from: date)
     }

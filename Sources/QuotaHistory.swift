@@ -239,7 +239,8 @@ enum QuotaHistory {
         return try encoder.encode(cycles)
     }
 
-    static func cycles(local: ScanResult, merged: ScanResult, now: Date = Date()) -> [QuotaCycle] {
+    static func cycles(local: ScanResult, merged: ScanResult, now: Date = Date(),
+                       activeSeries: ((QuotaCycle, [QuotaReading]) -> Void)? = nil) -> [QuotaCycle] {
         var readings = merged.quotaReadings
         for item in local.sessions where item.parsed.provider == "codex" {
             for s in item.parsed.quotaSamples {
@@ -354,6 +355,7 @@ enum QuotaHistory {
                     cycle.progress = QuotaProgress.build(readings: precise, overlapsCopy: overlapsCopy,
                         usage: onDevice, start: start, shared: shared[lower..<upper], codexPlan: codexPlan)
                     cycle.compare(to: previous)
+                    if start <= now, now < end, !cycle.endedEarly { activeSeries?(cycle, points) }
                     result.append(cycle)
                     previous = cycle
                 }
@@ -396,16 +398,17 @@ struct QuotaGroup: Identifiable {
     struct Window: Identifiable {
         let value: RateLimitWindowInfo
         let estimate: QuotaTokenEstimate?
+        let observedAt: Date
         var id: Int { value.windowMinutes }
     }
 
     var windows: [Window] {
         var values: [Window] = []
-        if let p = rate.primary { values.append(Window(value: p, estimate: primary)) }
+        if let p = rate.primary { values.append(Window(value: p, estimate: primary, observedAt: p.observedAt ?? rate.observedAt)) }
         if let s = rate.secondary, s.windowMinutes != rate.primary?.windowMinutes {
-            values.append(Window(value: s, estimate: secondary))
+            values.append(Window(value: s, estimate: secondary, observedAt: s.observedAt ?? rate.observedAt))
         }
-        if let missingWindow { values.append(Window(value: missingWindow, estimate: nil)) }
+        if let missingWindow { values.append(Window(value: missingWindow, estimate: nil, observedAt: missingWindow.observedAt ?? rate.observedAt)) }
         return values.sorted { $0.id < $1.id }
     }
 
@@ -430,7 +433,8 @@ struct QuotaGroup: Identifiable {
                       $0.period.rawValue != minutes && $0.start <= now && $0.end > now && !$0.endedEarly
                   }) else { return result }
             result.missingWindow = RateLimitWindowInfo(usedPercent: current.lastPercent,
-                                                       windowMinutes: current.period.rawValue, resetsAt: current.reset)
+                                                       windowMinutes: current.period.rawValue, resetsAt: current.reset,
+                                                       observedAt: current.lastObserved)
             return result
         }.filter { !$0.windows.isEmpty }
     }

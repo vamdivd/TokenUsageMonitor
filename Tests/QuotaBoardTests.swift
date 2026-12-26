@@ -44,10 +44,63 @@ extension MonitorTests {
         }
         expect(read(22, nil)?.reset == nil && read(22, nil)?.countdown == "—", "unknown reset")
         expect(read(0, january, .gemini)?.reset == nil, "no idle rolling date")
-        expect(read(100, base)?.remaining == 100 && read(100, base)?.reset == nil, "expiry at boundary")
+        expect(read(100, base)?.age == .expired && read(100, base)?.label == "—" && read(100, base)?.reset == nil, "expiry at boundary")
         expect(read(100, base.addingTimeInterval(9))?.countdown == "1m", "avoid zero-minute countdown")
         expect(read(0.1, january)?.label == ">99%" && read(100, january)?.label == "0%", "limits")
         expect(read(.nan, january) == nil && read(120, january) == nil, "invalid percentages")
+        let stale = QuotaDial(group: codex, now: base.addingTimeInterval(1801))
+        expect(stale.weekly?.age == .stale && stale.weekly?.countdown == "等待更新" &&
+               stale.weekly?.lead == nil, "scan time cannot renew an old percentage")
+        var past = window(12, january)
+        past.observedAt = base.addingTimeInterval(-7200)
+        let split = QuotaDial(group: group(.gemini, window(2, base.addingTimeInterval(2000), .fiveHours), past), now: base)
+        expect(split.short?.age == .fresh && split.weekly?.age == .stale, "each slot has independent freshness")
+        expect(QuotaDial(group: codex, now: base.addingTimeInterval(1800)).weekly?.age == .fresh, "fresh boundary")
+        let reset = base.addingTimeInterval(10800)
+        let short = QuotaSlot(pool: .codex, period: .fiveHours)
+        func trace(_ values: [Double], interval: Double = 600, plans: [String] = [], end: Date? = nil,
+                   period: QuotaPeriod = .fiveHours) -> QuotaTrace {
+            let samples = values.enumerated().map { i, pct in
+                QuotaReading(pool: .codex, period: period, plan: plans.isEmpty ? "pro" : plans[i],
+                             timestamp: base.addingTimeInterval(Double(i + 1 - values.count) * interval),
+                             reset: end ?? reset, percent: pct)
+            }
+            return QuotaTrace(period: period, reset: end ?? reset, plan: "pro", samples: samples)
+        }
+        let rapid = trace([40, 50, 60])
+        let high = group(.codex, window(60, reset, .fiveHours))
+        func status(_ trace: QuotaTrace, now: Date = base, pct: Double = 60) -> QuotaStatus {
+            let d = QuotaDial(group: group(.codex, window(pct, reset, .fiveHours)), now: now)
+            return QuotaStatus(dial: d, period: .fiveHours, traces: [short: trace], now: now)!
+        }
+        let risk = status(rapid)
+        expect(risk.reading.paceText == "比匀速多用了 20 个百分点", "budget and elapsed time are distinct")
+        expect(risk.fast && risk.exhaust == base.addingTimeInterval(2400), "forecast is measured from last reading")
+        expect(risk.shouldNotify(lastReset: nil) && !risk.shouldNotify(lastReset: reset.timeIntervalSince1970 - 60),
+               "one pace notice per window with jitter")
+        expect(!status(rapid, now: base.addingTimeInterval(1801)).fast, "stale must suppress alerts")
+        expect(status(rapid, now: base.addingTimeInterval(10800)).points.isEmpty, "old curve disappears at reset")
+        expect(!status(trace([10, 20, 30]), pct: 30).fast, "concentrated use below pace is not a pace alert")
+        expect(status(trace([40, 50, 60], end: reset.addingTimeInterval(61))).exhaust == nil, "different reset")
+        expect(status(trace([48, 50, 51], interval: 1200), pct: 51).atReset != nil, "forecast to reset")
+        expect(trace([20, 40, 60], interval: 60).projectedEnd == nil, "insufficient duration")
+        expect(trace([20, 40, 60], interval: 2000).points.last?.segment == 2 &&
+               trace([20, 40, 60], interval: 2000).projectedEnd == nil, "do not draw through gaps")
+        expect(trace([20, 40, 32]).projectedEnd == nil, "backwards reading invalidates rate")
+        expect(trace([30, 30, 30]).projectedEnd == nil, "plateau")
+        expect(trace([20, 40, 60], plans: ["plus", "pro", "pro"]).points.count == 2, "no plan mixing")
+        expect(trace([25, 35, 45], interval: 7200, end: base.addingTimeInterval(5*86400),
+                     period: .weekly).projectedEnd != nil, "weekly range")
+        let dense = trace((0..<5000).map { Double($0) / 100 }, interval: 1)
+        expect(dense.points.count <= 162 && dense.points.first?.remaining == 100 &&
+               dense.points.last?.date == base && dense.projectedEnd != nil, "bounded drawing, raw calculation")
+        let ranked = QuotaStatus.prioritized(groups: [partner, high], traces: [short: rapid], now: base)
+        expect(ranked.first?.menuTitle == "Codex 5h 余 40%", "earliest estimated exhaustion has priority")
+        let empty = group(.gemini, window(100, january))
+        expect(QuotaStatus.prioritized(groups: [high, empty], traces: [short: rapid], now: base).first?.id.pool == .gemini,
+               "exhausted window first")
+        expect(QuotaStatus.prioritized(groups: [codex], traces: [:], now: base.addingTimeInterval(3600)).first?.menuTitle
+               == "Codex 7d 上次余 85%", "stale percentage explicitly labeled")
         let end = date(2026, 3, 31, 23)
         let next = group(.codex, window(2, date(2026, 4, 7, 19)))
         let extra = QuotaResetMonth(now: end, dials: [QuotaDial(group: next, now: end)])

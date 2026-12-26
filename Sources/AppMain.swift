@@ -49,8 +49,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let pool = (info["progressPool"] as? String).flatMap(QuotaPool.init(rawValue:))
         let period = (info["progressPeriod"] as? Int).flatMap(QuotaPeriod.init(rawValue:))
         let reset = info["progressReset"] as? Double
+        let pacePool = (info["pacePool"] as? String).flatMap(QuotaPool.init(rawValue:))
+        let pacePeriod = (info["pacePeriod"] as? Int).flatMap(QuotaPeriod.init(rawValue:))
         Task { @MainActor in
-            if let pool, let period, let reset {
+            if let pacePool, let pacePeriod {
+                UsageStore.shared.showTrend(QuotaSlot(pool: pacePool, period: pacePeriod), openWindow: true)
+            } else if let pool, let period, let reset {
                 UsageStore.shared.openProgress(pool: pool, period: period,
                     reset: Date(timeIntervalSince1970: reset), openWindow: true)
             } else {
@@ -141,6 +145,12 @@ enum Entry {
             let scan1 = engine.scan()
             let s = engine.aggregate(scan1, daysWindow: .d30, providerFilter: .all, search: "")
             let scan2 = engine.scan()
+            func currentPercent(_ snapshot: RateLimitSnapshot?, _ value: RateLimitWindowInfo?) -> Double {
+                guard let snapshot, let value,
+                      ReadingAge(window: value, observedAt: value.observedAt ?? snapshot.observedAt, now: Date()) == .fresh
+                else { return -1 }
+                return value.usedPercent
+            }
             let out: [String: Any] = [
                 "matched_sessions": s.matchedSessions,
                 "scan_cached_files": scan1.statistics.cached,
@@ -157,20 +167,20 @@ enum Entry {
                 "agy_tokens_30d": s.agyBucket.totalTokens,
                 "cache_hit_rate": (s.summary.cacheHitRate * 100).rounded() / 100,
                 "today_tokens": s.today.totalTokens,
-                "quota_pct": s.rateLimit?.primary?.effectiveUsedPercent() ?? -1,
+                "quota_pct": currentPercent(s.rateLimit, s.rateLimit?.primary),
                 "quota_local_pct": ((s.quotaEstimate?.localUsedPercent ?? -1) * 10).rounded() / 10,
                 "quota_other_pct": ((s.quotaEstimate?.otherUsedPercent ?? -1) * 10).rounded() / 10,
                 "quota_local_tokens": s.quotaEstimate?.localExactTokens ?? -1,
                 "quota_other_est_tokens": s.quotaEstimate?.otherEstimatedTokens ?? -1,
                 "quota_rem_est_tokens": s.quotaEstimate?.remainingEstimatedTokens ?? -1,
                 "quota_tok_per_pct": s.quotaEstimate?.tokensPerPercent ?? -1,
-                "agy_gemini_5h_pct": ((s.agyRateLimit?.primary?.effectiveUsedPercent() ?? -1) * 10).rounded() / 10,
+                "agy_gemini_5h_pct": ((currentPercent(s.agyRateLimit, s.agyRateLimit?.primary)) * 10).rounded() / 10,
                 "agy_gemini_5h_local_tokens": s.agyQuotaEstimate?.localExactTokens ?? -1,
-                "agy_gemini_week_pct": ((s.agyRateLimit?.secondary?.effectiveUsedPercent() ?? -1) * 10).rounded() / 10,
+                "agy_gemini_week_pct": ((currentPercent(s.agyRateLimit, s.agyRateLimit?.secondary)) * 10).rounded() / 10,
                 "agy_gemini_week_local_tokens": s.agyWeeklyQuotaEstimate?.localExactTokens ?? -1,
-                "agy_partner_5h_pct": ((s.agyPartnerRateLimit?.primary?.effectiveUsedPercent() ?? -1) * 10).rounded() / 10,
+                "agy_partner_5h_pct": ((currentPercent(s.agyPartnerRateLimit, s.agyPartnerRateLimit?.primary)) * 10).rounded() / 10,
                 "agy_partner_5h_local_tokens": s.agyPartnerQuotaEstimate?.localExactTokens ?? -1,
-                "agy_partner_week_pct": ((s.agyPartnerRateLimit?.secondary?.effectiveUsedPercent() ?? -1) * 10).rounded() / 10,
+                "agy_partner_week_pct": ((currentPercent(s.agyPartnerRateLimit, s.agyPartnerRateLimit?.secondary)) * 10).rounded() / 10,
                 "agy_partner_week_local_tokens": s.agyPartnerWeeklyEstimate?.localExactTokens ?? -1,
                 "agy_plan": s.agyRateLimit?.planType ?? "none"
             ]

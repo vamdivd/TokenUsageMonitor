@@ -7,13 +7,14 @@ struct MenuBarLabel: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        let title = store.menuBarTitle
-        let ov = store.overview
-        let oa = store.quotaGroups.first { $0.pool == .codex }?.windows.map { $0.value.effectiveUsedPercent() }.max() ?? 0
-        let gm = ov?.agyRateLimit?.peakEffectiveUsedPercent() ?? 0
-        let cl = ov?.agyPartnerRateLimit?.peakEffectiveUsedPercent() ?? 0
-        HStack(spacing: 4) {
-            Image(nsImage: Self.makeGaugeIcon(p1: oa, p2: gm, p3: cl))
+        let statuses = store.quotaStatuses
+        let title = store.menuBarTitle(statuses)
+        func peak(_ pool: QuotaPool) -> Double {
+            statuses.filter { $0.id.pool == pool && $0.reading.age == .fresh }
+                .map(\.reading.window.usedPercent).max() ?? 0
+        }
+        return HStack(spacing: 4) {
+            Image(nsImage: Self.makeGaugeIcon(p1: peak(.codex), p2: peak(.gemini), p3: peak(.partner)))
             if !title.isEmpty {
                 Text(title).monospacedDigit()
             }
@@ -161,7 +162,7 @@ struct PopoverView: View {
             } else {
                 QuotaBoard(store: store, compact: true)
             }
-            if let hint = googleFailoverTip(geminiRL: snap.agyRateLimit, partnerRL: snap.agyPartnerRateLimit) {
+            if let hint = googleFailoverTip() {
                 Label(hint, systemImage: "arrow.triangle.branch")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -234,7 +235,7 @@ struct PopoverView: View {
             }
             Spacer(minLength: 0)
             if let overview = store.overview {
-                Text(Formatters.timeOnly.string(from: overview.generatedAt) + " 更新")
+                Text(Formatters.timeOnly.string(from: overview.generatedAt) + " 扫描")
                     .font(.caption).foregroundStyle(.secondary)
                 if overview.devices.count > 1 {
                     Text("· \(overview.devices.count) 台设备").font(.caption).foregroundStyle(.secondary)
@@ -357,14 +358,19 @@ struct PopoverView: View {
                     Text(plan.uppercased()).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if let pace = group.windows.first(where: { $0.id == QuotaPeriod.weekly.rawValue })?.value.weeklyPace() {
-                    Text(pace.shortBadgeText).font(.caption).foregroundStyle(Palette.pace(pace.level))
+                if let fast = store.quotaStatuses.first(where: { $0.id.pool == group.pool && $0.fast }) {
+                    Text(fast.id.period.tag + " 消耗偏快").font(.caption).foregroundStyle(.orange)
                 }
             }
             ForEach(group.windows) { item in
-                windowButton(item, pool: group.pool)
+                if item.age() == .fresh {
+                    windowButton(item, pool: group.pool)
+                } else {
+                    QuotaWaitingRow(store: store, item: item, pool: group.pool, compact: true)
+                }
             }
-            if let qe = group.primary, group.pool == .codex, let rem = qe.remainingEstimatedTokens {
+            if let qe = group.primary, group.pool == .codex, let rem = qe.remainingEstimatedTokens,
+               group.windows.first(where: { $0.id == group.rate.primary?.windowMinutes })?.age() == .fresh {
                 HStack(spacing: 4) {
                     Text("\(group.rate.primary?.windowLabel ?? "本轮")预计剩余 \(Formatters.tokens(rem)) Token")
                     if let turns = qe.estimatedRemainingTurns { Text("· \(Formatters.turns(turns))") }
@@ -418,16 +424,19 @@ struct PopoverView: View {
         .accessibilityLabel("\(pool.name)，\(window.limitTitle)，\(full)，已用 \(Formatters.percent(pct))，\(window.shortCountdownText())")
     }
 
-    private func googleFailoverTip(geminiRL: RateLimitSnapshot?, partnerRL: RateLimitSnapshot?) -> String? {
-        guard let gPeak = geminiRL?.peakEffectiveUsedPercent(),
-              let pPeak = partnerRL?.peakEffectiveUsedPercent() else {
-            return nil
+    private func googleFailoverTip() -> String? {
+        let statuses = store.quotaStatuses
+        func peak(_ pool: QuotaPool) -> Double? {
+            let values = statuses.filter { $0.id.pool == pool }
+            guard values.allSatisfy({ $0.reading.age == .fresh }) else { return nil }
+            return values.map(\.reading.window.usedPercent).max()
         }
+        guard let gPeak = peak(.gemini), let pPeak = peak(.partner) else { return nil }
         if pPeak >= 85 && gPeak <= 55 {
-            return "Claude & GPT 接近上限，同账号 Gemini 仅用 \(Int(gPeak.rounded()))% 可无缝承接"
+            return "Claude & GPT 接近上限，Gemini 还剩 \(Int((100 - gPeak).rounded()))%"
         }
         if gPeak >= 85 && pPeak <= 45 {
-            return "Gemini 接近上限，同账号 Claude & GPT 仅用 \(Int(pPeak.rounded()))% 可分流"
+            return "Gemini 接近上限，Claude & GPT 还剩 \(Int((100 - pPeak).rounded()))%"
         }
         return nil
     }

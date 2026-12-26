@@ -307,7 +307,9 @@ final class GistSyncService: @unchecked Sendable {
                 resetsAtEpoch: pw.resetsAt?.timeIntervalSince1970,
                 secondaryUsedPercent: rl.secondary?.usedPercent,
                 secondaryWindowMinutes: rl.secondary?.windowMinutes,
-                secondaryResetsAtEpoch: rl.secondary?.resetsAt?.timeIntervalSince1970
+                secondaryResetsAtEpoch: rl.secondary?.resetsAt?.timeIntervalSince1970,
+                primaryObservedAtEpoch: pw.observedAt?.timeIntervalSince1970,
+                secondaryObservedAtEpoch: rl.secondary?.observedAt?.timeIntervalSince1970
             )
         }
 
@@ -361,15 +363,15 @@ final class GistSyncService: @unchecked Sendable {
             ]
             for (pool, rate) in pools {
                 guard let rate else { continue }
-                let windows: [(Int?, Double?, Double?)] = [
-                    (rate.windowMinutes, rate.usedPercent, rate.resetsAtEpoch),
-                    (rate.secondaryWindowMinutes, rate.secondaryUsedPercent, rate.secondaryResetsAtEpoch)
+                let windows: [(Int?, Double?, Double?, Double?)] = [
+                    (rate.windowMinutes, rate.usedPercent, rate.resetsAtEpoch, rate.primaryObservedAtEpoch),
+                    (rate.secondaryWindowMinutes, rate.secondaryUsedPercent, rate.secondaryResetsAtEpoch, rate.secondaryObservedAtEpoch)
                 ]
-                for (minutes, percent, reset) in windows {
+                for (minutes, percent, reset, observed) in windows {
                     guard let minutes, let period = QuotaPeriod(rawValue: minutes),
                           let percent, (0...100).contains(percent), let reset else { continue }
                     readings.append(QuotaReading(pool: pool, period: period, plan: rate.planType,
-                        timestamp: Date(timeIntervalSince1970: rate.observedAtEpoch),
+                        timestamp: Date(timeIntervalSince1970: observed ?? rate.observedAtEpoch),
                         reset: Date(timeIntervalSince1970: reset), percent: percent, remote: true))
                 }
             }

@@ -70,7 +70,9 @@ extension MonitorTests {
         expect(!signal.shouldNotify(lastReset: tag, now: now), "deduplicate after restart")
         expect(!signal.shouldNotify(lastReset: tag - 59, now: now), "reset jitter")
         expect(signal.shouldNotify(lastReset: tag - week, now: now), "new cycle can alert")
-        expect(!signal.shouldNotify(lastReset: nil, now: now.addingTimeInterval(3601)), "stale observation")
+        let stale = signal.cycle.progress!.lastTime.addingTimeInterval(1801)
+        expect(!signal.shouldNotify(lastReset: nil, now: stale), "stale observation")
+        expect(ProgressSignal.active(in: rows, threshold: 25, now: stale).isEmpty, "stale progress hides banner")
         expect(ProgressSignal.active(in: rows, threshold: 25, now: now.addingTimeInterval(week)).isEmpty, "no historical notification")
 
         let readings = [(0, 0.0), (30, 3.0), (40, 5.0), (50, 4.0), (60, 5.0), (70, 8.2), (80, 10.9), (90, 12.0)]

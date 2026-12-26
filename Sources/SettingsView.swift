@@ -59,7 +59,9 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("同进度用量下降提醒", isOn: $store.progressNotificationsEnabled)
+                Toggle("消耗过快提醒", isOn: $store.paceNotificationsEnabled)
+                    .toggleStyle(.switch)
+                Toggle("疑似缩水提醒（同进度用量下降）", isOn: $store.progressNotificationsEnabled)
                     .toggleStyle(.switch)
                 Picker("下降幅度", selection: $store.progressThreshold) {
                     ForEach(ProgressComparison.thresholds, id: \.self) { value in
@@ -71,8 +73,9 @@ struct SettingsView: View {
                 Text("额度变化")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("对照前 3 轮的可比记录。Codex 按速度折算后判断，模式不全时暂停提醒。两个进度点都通过复核后，每个窗口每轮最多通知一次。")
-                    if let warning = store.notificationWarning, store.progressNotificationsEnabled {
+                    Text("比匀速多用至少 10 个百分点，且按最近的速度预计提前至少 10% 的周期用完时，提醒消耗过快。")
+                    Text("疑似缩水会对照前 3 轮的可比记录。Codex 按速度折算后判断，模式不全时暂停提醒。两个进度点都通过复核后，每个窗口每轮最多通知一次。")
+                    if let warning = store.notificationWarning, store.progressNotificationsEnabled || store.paceNotificationsEnabled {
                         Text(warning).foregroundStyle(Palette.decrease)
                     }
                 }

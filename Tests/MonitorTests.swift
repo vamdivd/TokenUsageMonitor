@@ -149,6 +149,15 @@ import SQLite3
         expect(shown[0].windows.map(\.value.usedPercent) == [25, 42], "weekly-only poll keeps valid five-hour reading")
         expect(shown[0].windows.first?.estimate == nil && update.rateLimit?.secondary == nil,
                "do not transfer weekly estimates or rewrite the underlying observations")
+        let analysis = QuotaTrace.analyze(local: update, merged: update, overview: latest, now: now)
+        let statuses = QuotaStatus.prioritized(groups: shown, traces: analysis.traces, now: now)
+        expect(analysis.traces.count == 2 && statuses.first?.points.count == 3 &&
+               statuses.last?.points.count == 2, "both period curves keep only real readings")
+        expect(statuses.last?.reading.observedAt == Date(timeIntervalSince1970: Double(t + 100)) &&
+               statuses.first?.reading.observedAt == Date(timeIntervalSince1970: Double(t + 140)),
+               "new weekly poll cannot refresh missing short window")
+        let exported = try QuotaHistory.export(analysis.cycles)
+        expect(exported == (try? QuotaHistory.export(history(update))), "curve data stays out of history export")
         let expired = QuotaGroup.available(latest, cycles: history(update), now: now.addingTimeInterval(18000))
         expect(expired[0].windows.map(\.id) == [10080], "expired historical observations excluded")
         let changed = history(scan([], [reading(now.addingTimeInterval(-1000), 100, 45, plan: "plus", period: .fiveHours)]))
@@ -313,6 +322,15 @@ import SQLite3
                                      windowMinutes: 300, resetsAtEpoch: timestamp + 15000,
                                      secondaryUsedPercent: 10, secondaryWindowMinutes: 10080,
                                      secondaryResetsAtEpoch: timestamp + 500000)
+        var distinct = synced
+        distinct.secondaryObservedAtEpoch = timestamp - 3600
+        var independent = peer
+        independent.agyRateLimit = distinct
+        let captures = GistSyncService.peerReadings(for: [independent])
+        expect(captures.first { $0.period == .weekly }?.timestamp == Date(timeIntervalSince1970: timestamp - 3600),
+               "preserve peer bucket observation dates")
+        expect(captures.first { $0.period == .fiveHours }?.timestamp == Date(timeIntervalSince1970: timestamp),
+               "legacy snapshot falls back to common observation date")
         var reporting = peer
         reporting.agyRateLimit = synced
         GistSyncService.saveCachedPeers([reporting], excludingDeviceId: "local")

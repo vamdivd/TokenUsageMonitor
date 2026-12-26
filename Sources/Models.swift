@@ -48,7 +48,7 @@ enum MenuBarDisplayStyle: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .compactGauge: return "紧凑三柱仪 + 峰值百分比 (刘海屏推荐)"
+        case .compactGauge: return "优先关注的剩余额度（自动）"
         case .todayAndTripleQuota: return "今日用量 + OpenAI / Google 额度明细"
         case .todayAndDualQuota: return "今日用量 + OpenAI / Google 峰值额度"
         case .todayAndQuota: return "今日用量 + OpenAI 额度"
@@ -146,23 +146,12 @@ struct UsageEvent: Codable {
     var totalTokens: Int64 { totalInput + output }
 }
 
-enum QuotaPaceLevel {
-    case comfortable, balanced, fast, critical
-}
-
-struct QuotaPaceInfo {
-    let level: QuotaPaceLevel
-    let elapsedPercent: Double
-    let paceRatio: Double
-    let projectedExhaustDate: Date?
-    let summaryText: String
-    let shortBadgeText: String
-}
-
 struct RateLimitWindowInfo: Codable {
     let usedPercent: Double
     let windowMinutes: Int
     let resetsAt: Date?
+    // Only reconstructed windows can have a different age from their snapshot.
+    var observedAt: Date? = nil
 
     var windowLabel: String {
         if windowMinutes == 10080 { return "每周额度" }
@@ -191,7 +180,7 @@ struct RateLimitWindowInfo: Codable {
     }
 
     func isIdleFull(now: Date = Date()) -> Bool {
-        effectiveUsedPercent(now: now) < 0.05 && (resetsAt == nil || resetsAt! <= now)
+        usedPercent < 0.05 && resetsAt == nil
     }
 
     func countdownText(now: Date = Date()) -> String {
@@ -203,7 +192,7 @@ struct RateLimitWindowInfo: Codable {
             return "重置时间未知"
         }
         let rem = Int(r.timeIntervalSince(now))
-        if rem <= 0 { return "满额待用" }
+        if rem <= 0 { return "等待更新" }
         let d = rem / 86400, h = (rem % 86400) / 3600, m = (rem % 3600) / 60
         if d > 0 { return "\(d) 天 \(h) 小时后重置" }
         if h > 0 { return "\(h) 小时 \(m) 分钟后重置" }
@@ -213,7 +202,7 @@ struct RateLimitWindowInfo: Codable {
     func shortCountdownText(now: Date = Date()) -> String {
         guard let r = resetsAt else { return usedPercent < 0.05 ? "满额待用" : "—" }
         let rem = Int(r.timeIntervalSince(now))
-        if rem <= 0 { return "满额待用" }
+        if rem <= 0 { return "等待更新" }
         let d = rem / 86400, h = (rem % 86400) / 3600, m = (rem % 3600) / 60
         if d > 0 { return "\(d)天\(h)小时后重置" }
         if h > 0 { return "\(h)小时\(m)分后重置" }
@@ -223,73 +212,11 @@ struct RateLimitWindowInfo: Codable {
     func compactCountdownText(now: Date = Date()) -> String {
         guard let r = resetsAt else { return usedPercent < 0.05 ? "满额待用" : "—" }
         let rem = Int(r.timeIntervalSince(now))
-        if rem <= 0 { return "满额待用" }
+        if rem <= 0 { return "等待更新" }
         let d = rem / 86400, h = (rem % 86400) / 3600, m = (rem % 3600) / 60
         if d > 0 { return "\(d)d \(h)h 后重置" }
         if h > 0 { return "\(h)h \(m)m 后重置" }
         return "\(max(1, m))m 后重置"
-    }
-
-    /// Evaluates burn-rate pacing vs elapsed time fraction for weekly quota windows.
-    func weeklyPace(now: Date = Date()) -> QuotaPaceInfo? {
-        guard windowMinutes >= 10080, let r = resetsAt, r > now else { return nil }
-        let used = effectiveUsedPercent(now: now)
-        let totalSec = Double(windowMinutes * 60)
-        let remSec = r.timeIntervalSince(now)
-        let elapsedSec = max(0, totalSec - remSec)
-        let elapsedPct = min(100.0, max(0.0, elapsedSec / totalSec * 100.0))
-
-        if used >= 95.0 {
-            return QuotaPaceInfo(
-                level: .critical,
-                elapsedPercent: elapsedPct,
-                paceRatio: 9.9,
-                projectedExhaustDate: now,
-                summaryText: "周期已过 \(Int(elapsedPct.rounded()))% · 即将触顶",
-                shortBadgeText: "即将触顶"
-            )
-        }
-        if elapsedPct < 3.0 && used < 5.0 { return nil }
-
-        let effElapsed = max(3.0, elapsedPct)
-        let ratio = used / effElapsed
-
-        if used >= 8.0 && ratio >= 1.15 && elapsedSec > 1800 {
-            let ratePerSec = used / elapsedSec
-            let secToExhaust = max(0, 100.0 - used) / ratePerSec
-            if secToExhaust < remSec {
-                let exhaustDate = now.addingTimeInterval(secToExhaust)
-                let dayStr = Formatters.monthDayShort.string(from: exhaustDate)
-                return QuotaPaceInfo(
-                    level: .fast,
-                    elapsedPercent: elapsedPct,
-                    paceRatio: ratio,
-                    projectedExhaustDate: exhaustDate,
-                    summaryText: "周期已过 \(Int(elapsedPct.rounded()))% · 偏快，按均速约 \(dayStr) 触顶",
-                    shortBadgeText: "约\(dayStr)触顶"
-                )
-            }
-        }
-
-        if ratio <= 0.85 {
-            return QuotaPaceInfo(
-                level: .comfortable,
-                elapsedPercent: elapsedPct,
-                paceRatio: ratio,
-                projectedExhaustDate: nil,
-                summaryText: "周期已过 \(Int(elapsedPct.rounded()))% · 余量充裕",
-                shortBadgeText: "余量充裕"
-            )
-        }
-
-        return QuotaPaceInfo(
-            level: .balanced,
-            elapsedPercent: elapsedPct,
-            paceRatio: ratio,
-            projectedExhaustDate: nil,
-            summaryText: "周期已过 \(Int(elapsedPct.rounded()))% · 配速均衡",
-            shortBadgeText: "配速均衡"
-        )
     }
 }
 
@@ -302,12 +229,6 @@ struct RateLimitSnapshot: Codable {
 
     func window(_ period: QuotaPeriod) -> RateLimitWindowInfo? {
         [primary, secondary].compactMap { $0 }.first { $0.windowMinutes == period.rawValue }
-    }
-
-    func peakEffectiveUsedPercent(now: Date = Date()) -> Double {
-        let p = primary?.effectiveUsedPercent(now: now) ?? 0
-        let s = secondary?.effectiveUsedPercent(now: now) ?? 0
-        return max(p, s)
     }
 }
 
@@ -381,6 +302,8 @@ struct SyncedRateLimit: Codable, Equatable {
     var secondaryUsedPercent: Double? = nil
     var secondaryWindowMinutes: Int? = nil
     var secondaryResetsAtEpoch: Double? = nil
+    var primaryObservedAtEpoch: Double? = nil
+    var secondaryObservedAtEpoch: Double? = nil
 }
 
 struct ReleaseManifest: Codable, Equatable {

@@ -15,6 +15,20 @@ final class UsageStore: ObservableObject {
     @Published var isRefreshing = false
     @Published private(set) var todayCodexSpeed: SpeedTotals?
     @Published var quotaCycles: [QuotaCycle] = []
+    @Published private(set) var quotaTraces: [QuotaSlot: QuotaTrace] = [:]
+    @Published var selectedTrend: QuotaSlot?
+
+    func showTrend(_ slot: QuotaSlot, openWindow: Bool = false) {
+        if slot.pool != .codex, boardGooglePool != slot.pool { boardGooglePool = slot.pool }
+        selectedTrend = slot
+        if openWindow {
+            page = .overview
+            openDashboard()
+        }
+    }
+    var quotaStatuses: [QuotaStatus] {
+        QuotaStatus.prioritized(groups: quotaGroups, traces: quotaTraces)
+    }
     @Published var historyPool: QuotaPool = .codex {
         didSet {
             selectedCycleID = nil
@@ -60,7 +74,11 @@ final class UsageStore: ObservableObject {
     // UI state shared by windows and the menu bar.
     @Published var page: SidebarPage? = .overview
     @Published var chartMode: ChartStackMode = .provider
-    @Published var boardGooglePool: QuotaPool = .gemini
+    @Published var preferredGooglePool: QuotaPool?
+    var boardGooglePool: QuotaPool {
+        get { preferredGooglePool ?? quotaStatuses.first { $0.id.pool != .codex }?.id.pool ?? .gemini }
+        set { preferredGooglePool = newValue }
+    }
     @Published var popoverPane: PopoverPane = .trend
     @Published var popoverProjectScope: PopoverProjectScope = .today
     @Published var popoverTrendScope: PopoverTrendScope = .todayHourly {
@@ -100,6 +118,14 @@ final class UsageStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(quotaNotificationsEnabled, forKey: "quotaNotificationsEnabled")
             if quotaNotificationsEnabled { requestNotificationPermissionIfNeeded() }
+        }
+    }
+    @Published var paceNotificationsEnabled: Bool {
+        didSet {
+            if liveMode {
+                UserDefaults.standard.set(paceNotificationsEnabled, forKey: "paceNotificationsEnabled")
+                if paceNotificationsEnabled { requestNotificationPermissionIfNeeded() }
+            }
         }
     }
     @Published var progressNotificationsEnabled: Bool {
@@ -265,7 +291,10 @@ final class UsageStore: ObservableObject {
         }
 
         hideAutomatedSessions = d.bool(forKey: "hideAutomatedSessions")
-        quotaNotificationsEnabled = d.object(forKey: "quotaNotificationsEnabled") == nil ? true : d.bool(forKey: "quotaNotificationsEnabled")
+        let quotaAlerts = d.object(forKey: "quotaNotificationsEnabled") == nil ? true : d.bool(forKey: "quotaNotificationsEnabled")
+        quotaNotificationsEnabled = quotaAlerts
+        paceNotificationsEnabled = d.object(forKey: "paceNotificationsEnabled") == nil
+            ? quotaAlerts : d.bool(forKey: "paceNotificationsEnabled")
         progressNotificationsEnabled = d.object(forKey: "progressNotificationsEnabled") == nil
             ? true : d.bool(forKey: "progressNotificationsEnabled")
         let percent = d.integer(forKey: "progressThreshold")
@@ -281,7 +310,7 @@ final class UsageStore: ObservableObject {
         if let savedAliases = d.dictionary(forKey: "deviceAliasesDict") as? [String: String] {
             deviceAliases = savedAliases
         }
-        menuBarStyle = MenuBarDisplayStyle(rawValue: d.string(forKey: "menuBarStyle") ?? "") ?? .todayAndTripleQuota
+        menuBarStyle = MenuBarDisplayStyle(rawValue: d.string(forKey: "menuBarStyle") ?? "") ?? .compactGauge
         let iv = d.integer(forKey: "refreshIntervalSeconds")
         refreshIntervalSeconds = iv > 0 ? iv : 30
         launchAtLogin = FileManager.default.fileExists(atPath: Self.launchAgentURL.path)
@@ -294,7 +323,7 @@ final class UsageStore: ObservableObject {
             checkPostUpgradeToast(defaults: d)
             configureGlobalHotkeyIfLive()
             registerWindowLifecycleObservers()
-            if quotaNotificationsEnabled || progressNotificationsEnabled { requestNotificationPermissionIfNeeded() }
+            if quotaNotificationsEnabled || paceNotificationsEnabled || progressNotificationsEnabled { requestNotificationPermissionIfNeeded() }
             refresh()
             restartTimer()
             startGistTimer()
@@ -476,8 +505,9 @@ final class UsageStore: ObservableObject {
         let merged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId,
                                            localDeviceName: localDeviceName, peers: peers, deviceAliases: deviceAliases)
         lastMergedScan = merged
-        overview = engine.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
-        quotaCycles = QuotaHistory.cycles(local: raw, merged: merged)
+        let ov = engine.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
+        overview = ov
+        (quotaCycles, quotaTraces) = QuotaTrace.analyze(local: raw, merged: merged, overview: ov)
         todayCodexSpeed = QuotaHistory.todaySpeed(local: raw, cycles: quotaCycles)
         updateProgressSignals()
         reaggregateSynchronously()
@@ -497,7 +527,7 @@ final class UsageStore: ObservableObject {
                                              peers: peers, deviceAliases: aliases)
             let ov = eng.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
             let snap = current.aggregate(merged, using: eng, overview: ov)
-            let history = QuotaHistory.cycles(local: raw, merged: merged)
+            let (history, traces) = QuotaTrace.analyze(local: raw, merged: merged, overview: ov)
             let todaySpeed = QuotaHistory.todaySpeed(local: raw, cycles: history)
             DispatchQueue.main.async {
                 guard let self, self.mergeRevision == revision else { return }
@@ -505,13 +535,15 @@ final class UsageStore: ObservableObject {
                 self.lastMergedScan = merged
                 self.overview = ov
                 self.quotaCycles = history
+                self.quotaTraces = traces
                 self.todayCodexSpeed = todaySpeed
                 if current == self.filters {
                     self.snapshot = snap
                 } else {
                     self.reaggregate()
                 }
-                self.evaluateQuotaNotifications(ov)
+                self.evaluateQuotaNotifications()
+                self.evaluatePaceNotifications()
                 self.updateProgressSignals()
             }
         }
@@ -1243,24 +1275,25 @@ final class UsageStore: ObservableObject {
 
     // MARK: Menu bar
 
-    var menuBarTitle: String {
+    func menuBarTitle(_ statuses: [QuotaStatus]) -> String {
         guard let ov = overview else { return "" }
         let today = Formatters.compactTokens(ov.today.totalTokens)
-        let oaPct = quotaGroups.first { $0.pool == .codex }?.windows.map { Int($0.value.effectiveUsedPercent().rounded()) }.max()
-        let gPct: Int? = ov.agyRateLimit.flatMap { $0.primary != nil ? Int(round($0.peakEffectiveUsedPercent())) : nil }
-        let pPct: Int? = ov.agyPartnerRateLimit.flatMap { $0.primary != nil ? Int(round($0.peakEffectiveUsedPercent())) : nil }
-
-        let oaStr = oaPct.map { "OpenAI \($0)%" }
+        func peak(_ pool: QuotaPool) -> Int? {
+            statuses.filter { $0.id.pool == pool && $0.reading.age == .fresh }
+                .map { Int($0.reading.window.usedPercent.rounded()) }.max()
+        }
+        let oaPct = peak(.codex), gPct = peak(.gemini), pPct = peak(.partner)
+        let oaStr = oaPct.map { "Codex 已用 \($0)%" }
         let googleDetailStr: String? = {
-            if let g = gPct, let p = pPct { return "Google \(g)%/\(p)%" }
-            if let g = gPct { return "Google \(g)%" }
-            if let p = pPct { return "Google \(p)%" }
+            if let g = gPct, let p = pPct { return "Google 已用 \(g)%/\(p)%" }
+            if let g = gPct { return "Google 已用 \(g)%" }
+            if let p = pPct { return "Google 已用 \(p)%" }
             return nil
         }()
         let googlePeakStr: String? = {
             let vals = [gPct, pPct].compactMap { $0 }
             guard let m = vals.max() else { return nil }
-            return "Google \(m)%"
+            return "Google 已用 \(m)%"
         }()
 
         let detailParts = [oaStr, googleDetailStr].compactMap { $0 }
@@ -1269,18 +1302,16 @@ final class UsageStore: ObservableObject {
         let peakParts = [oaStr, googlePeakStr].compactMap { $0 }
         let peakJoined = peakParts.isEmpty ? nil : peakParts.joined(separator: " · ")
 
-        let allPcts = [oaPct, gPct, pPct].compactMap { $0 }
-        let highestPctStr = allPcts.max().map { "\($0)%" }
-
+        let fallback = statuses.isEmpty ? today : "等待更新"
         switch menuBarStyle {
-        case .compactGauge: return highestPctStr ?? ""
+        case .compactGauge: return statuses.first?.menuTitle ?? today
         case .todayAndTripleQuota: return detailJoined.map { "\(today) · \($0)" } ?? today
         case .todayAndDualQuota: return peakJoined.map { "\(today) · \($0)" } ?? today
         case .todayAndQuota: return oaStr.map { "\(today) · \($0)" } ?? today
-        case .tripleQuotaOnly: return detailJoined ?? today
-        case .dualQuotaOnly: return peakJoined ?? today
+        case .tripleQuotaOnly: return detailJoined ?? fallback
+        case .dualQuotaOnly: return peakJoined ?? fallback
         case .todayOnly: return today
-        case .quotaOnly: return oaStr ?? today
+        case .quotaOnly: return oaStr ?? "Codex 等待更新"
         case .iconOnly: return ""
         }
     }
@@ -1330,7 +1361,14 @@ final class UsageStore: ObservableObject {
             progressSignals = []
             return
         }
-        let alerts = ProgressSignal.active(in: quotaCycles, threshold: progressThreshold)
+        let now = Date()
+        let current = quotaStatuses
+        let alerts = ProgressSignal.active(in: quotaCycles, threshold: progressThreshold, now: now).filter { alert in
+            return current.contains {
+                $0.id == QuotaSlot(pool: alert.cycle.pool, period: alert.cycle.period) &&
+                $0.reading.age == .fresh && abs($0.reading.reset?.timeIntervalSince(alert.cycle.reset) ?? .infinity) <= 60
+            }
+        }
         progressSignals = alerts
         guard canUseUserNotifications else { return }
         // A pre-1.10 notification used raw tokens. Retire only those obsolete
@@ -1354,37 +1392,60 @@ final class UsageStore: ObservableObject {
             let key = "quotaProgressNoticeV1." + alert.id
             let reset = alert.cycle.reset.timeIntervalSince1970
             let previous = UserDefaults.standard.object(forKey: key) as? Double
-            guard alert.shouldNotify(lastReset: previous),
-                  nextNotificationAttempt[key] ?? .distantPast <= Date(),
-                  notifyingWindows.insert(key).inserted else { continue }
+            guard alert.shouldNotify(lastReset: previous) else { continue }
             let content = UNMutableNotificationContent()
             content.title = alert.title
             content.body = alert.message
             content.sound = .default
             content.userInfo = ["progressPool": alert.cycle.pool.rawValue,
                                 "progressPeriod": alert.cycle.period.rawValue, "progressReset": reset]
-            let request = UNNotificationRequest(identifier: "\(key).\(Int(reset))", content: content, trigger: nil)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { self.notifyingWindows.remove(key) }
-                let center = UNUserNotificationCenter.current()
-                let status = await center.notificationSettings().authorizationStatus
-                guard status == .authorized || status == .provisional,
-                      self.progressNotificationsEnabled,
-                      self.progressSignals.contains(where: { $0.cycle.id == alert.cycle.id }) else { return }
-                do {
-                    try await center.add(request)
-                    UserDefaults.standard.set(reset, forKey: key)
-                    self.notificationWarning = nil
-                } catch {
-                    self.nextNotificationAttempt[key] = Date().addingTimeInterval(600)
-                    self.notificationWarning = "未能发送系统通知，仍会在应用内提示。"
+            sendOnce(key: key, reset: reset, content: content) { store in
+                store.progressNotificationsEnabled && store.progressSignals.contains { $0.cycle.id == alert.cycle.id }
+            }
+        }
+    }
+
+    private func evaluatePaceNotifications() {
+        guard canUseUserNotifications, paceNotificationsEnabled else { return }
+        for status in quotaStatuses where status.fast {
+            let key = status.id.noticeKey
+            guard let date = status.reading.reset,
+                  status.shouldNotify(lastReset: UserDefaults.standard.object(forKey: key) as? Double) else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = "\(status.id.name) 消耗偏快"
+            content.body = "\(status.reading.paceText ?? "")。按近期速度，\(status.outcome)。"
+            content.userInfo = ["pacePool": status.id.pool.rawValue, "pacePeriod": status.id.period.rawValue]
+            sendOnce(key: key, reset: date.timeIntervalSince1970, content: content) { store in
+                store.paceNotificationsEnabled && store.quotaStatuses.contains {
+                    $0.id == status.id && $0.fast && $0.reading.reset == date
                 }
             }
         }
     }
 
-    private func evaluateQuotaNotifications(_ ov: DashboardSnapshot) {
+    private func sendOnce(key: String, reset: Double, content: UNNotificationContent,
+                          valid: @escaping (UsageStore) -> Bool) {
+        guard nextNotificationAttempt[key] ?? .distantPast <= Date(),
+              notifyingWindows.insert(key).inserted else { return }
+        let request = UNNotificationRequest(identifier: "\(key).\(Int(reset))", content: content, trigger: nil)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.notifyingWindows.remove(key) }
+            let center = UNUserNotificationCenter.current()
+            let status = await center.notificationSettings().authorizationStatus
+            guard status == .authorized || status == .provisional, valid(self) else { return }
+            do {
+                try await center.add(request)
+                UserDefaults.standard.set(reset, forKey: key)
+                self.notificationWarning = nil
+            } catch {
+                self.nextNotificationAttempt[key] = Date().addingTimeInterval(600)
+                self.notificationWarning = "未能发送系统通知，仍会在应用内提示。"
+            }
+        }
+    }
+
+    private func evaluateQuotaNotifications() {
         guard quotaNotificationsEnabled, canUseUserNotifications else { return }
         let d = UserDefaults.standard
         let storeKey = "quotaAlertRecordsV1"
@@ -1395,19 +1456,14 @@ final class UsageStore: ObservableObject {
             records = decoded
         }
 
-        let buckets: [(key: String, label: String, win: RateLimitWindowInfo?)] = [
-            ("openai-5h", "OpenAI · Codex 5 小时限额", ov.rateLimit?.window(.fiveHours)),
-            ("openai-week", "OpenAI · Codex 每周限额", ov.rateLimit?.window(.weekly)),
-            ("gemini-5h", "Google · Gemini 5 小时限额", ov.agyRateLimit?.window(.fiveHours)),
-            ("gemini-week", "Google · Gemini 每周限额", ov.agyRateLimit?.window(.weekly)),
-            ("claude-5h", "Google · Claude & GPT 5 小时限额", ov.agyPartnerRateLimit?.window(.fiveHours)),
-            ("claude-week", "Google · Claude & GPT 每周限额", ov.agyPartnerRateLimit?.window(.weekly))
-        ]
-
         var changed = isInitialSeed
-        for b in buckets {
-            guard let w = b.win else { continue }
-            let pct = w.effectiveUsedPercent()
+        for status in quotaStatuses where status.reading.age == .fresh {
+            let pool = status.id.pool
+            let prefix = pool == .codex ? "openai" : (pool == .gemini ? "gemini" : "claude")
+            let key = prefix + (status.id.period == .weekly ? "-week" : "-5h")
+            let label = "\(pool.name) \(status.id.period.name)限额"
+            let w = status.reading.window
+            let pct = w.usedPercent
             let cycleTag: String = {
                 if let r = w.resetsAt, r > Date() {
                     return String(Int((r.timeIntervalSince1970 / 600.0).rounded()))
@@ -1416,25 +1472,25 @@ final class UsageStore: ObservableObject {
             }()
             let tier: Int = pct >= 95.0 ? 2 : (pct >= 80.0 ? 1 : 0)
 
-            if isInitialSeed || records[b.key] == nil {
-                records[b.key] = QuotaAlertRecord(cycleTag: cycleTag, notifiedTier: tier, peakPercent: pct)
+            if isInitialSeed || records[key] == nil {
+                records[key] = QuotaAlertRecord(cycleTag: cycleTag, notifiedTier: tier, peakPercent: pct)
                 changed = true
                 continue
             }
 
-            var prev = records[b.key]!
+            var prev = records[key]!
             let resetOccurred = (prev.cycleTag != cycleTag && prev.cycleTag != "idle") || (prev.peakPercent >= 75.0 && pct < 5.0)
 
             if resetOccurred {
                 if prev.peakPercent >= 75.0 && pct < 10.0 {
                     postQuotaNotification(
-                        id: "\(b.key)-recovered-\(Int(Date().timeIntervalSince1970))",
-                        title: "额度已满血恢复",
-                        body: "\(b.label) 已重置归零，可继续满额使用。"
+                        id: "\(key)-recovered-\(Int(Date().timeIntervalSince1970))",
+                        title: "额度已重置",
+                        body: "\(label) 已重置，剩余 \(status.reading.label)。"
                     )
                 }
                 prev = QuotaAlertRecord(cycleTag: cycleTag, notifiedTier: tier, peakPercent: pct)
-                records[b.key] = prev
+                records[key] = prev
                 changed = true
                 continue
             }
@@ -1451,14 +1507,14 @@ final class UsageStore: ObservableObject {
                 let pctInt = Int(pct.rounded())
                 let head = tier >= 2 ? "额度即将耗尽 (\(pctInt)%)" : "额度接近上限 (\(pctInt)%)"
                 postQuotaNotification(
-                    id: "\(b.key)-tier\(tier)-\(cycleTag)",
+                    id: "\(key)-tier\(tier)-\(cycleTag)",
                     title: head,
-                    body: "\(b.label) 已使用 \(pctInt)%（\(w.shortCountdownText())）。"
+                    body: "\(label) 已使用 \(pctInt)%（\(w.shortCountdownText())）。"
                 )
                 prev.notifiedTier = tier
                 changed = true
             }
-            records[b.key] = prev
+            records[key] = prev
         }
 
         if changed, let encoded = try? JSONEncoder().encode(records) {

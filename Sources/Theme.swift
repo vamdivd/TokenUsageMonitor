@@ -49,15 +49,6 @@ enum Palette {
         return base
     }
 
-    static func pace(_ level: QuotaPaceLevel) -> Color {
-        switch level {
-        case .critical: return Color(nsColor: .systemRed)
-        case .fast: return Color(nsColor: .systemOrange)
-        case .comfortable: return Color(nsColor: .secondaryLabelColor)
-        case .balanced: return Color(nsColor: .secondaryLabelColor)
-        }
-    }
-
     // Neutral backgrounds leave system colors free for actions and chart series.
     static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua

@@ -40,6 +40,38 @@ enum SnapshotRenderer {
         print("wrote \(path) \(Int(size.width))x\(Int(size.height))")
     }
 
+    private static func renderQuotaPanels(_ store: UsageStore, _ outDir: String) {
+        let visible = QuotaDial.visible(store.quotaGroups, selecting: store.boardGooglePool, now: Date())
+        guard let dial = visible.first else { return }
+        let main = QuotaSlot(pool: dial.id, period: dial.weekly != nil ? .weekly : .fiveHours)
+        let width = PopoverView.width
+        let original = store.selectedTrend
+        defer { store.selectedTrend = original }
+        render(VStack(spacing: 0) {
+            MenuBarLabel(store: store).padding(.vertical, 7)
+            Divider()
+            PopoverView(store: store)
+        }, width: width, height: nil, dark: true, path: "\(outDir)/quota-menu.png")
+        render(QuotaBoard(store: store, compact: true, inspection: main).padding(13).background(Palette.canvas),
+               width: width, height: nil, dark: true, path: "\(outDir)/quota-inspect.png")
+        for period in QuotaPeriod.allCases {
+            store.selectedTrend = QuotaSlot(pool: dial.id, period: period)
+            render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
+                   width: width, height: nil, dark: true, path: "\(outDir)/quota-trend-\(period.tag).png")
+        }
+        for group in store.quotaGroups where group.pool != .codex {
+            let originalPool = store.preferredGooglePool
+            store.boardGooglePool = group.pool
+            store.selectedTrend = QuotaSlot(pool: group.pool, period: .weekly)
+            render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
+                   width: width, height: nil, dark: true, path: "\(outDir)/quota-trend-\(group.pool.rawValue).png")
+            store.preferredGooglePool = originalPool
+        }
+        store.selectedTrend = main
+        render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
+               width: 703, height: nil, dark: false, path: "\(outDir)/quota-trend-small.png")
+    }
+
     static func runQuota(outDir: String, withPeers: Bool) {
         NSApplication.shared.setActivationPolicy(.accessory)
         try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
@@ -47,6 +79,7 @@ enum SnapshotRenderer {
         let id = UserDefaults.standard.string(forKey: "syncDeviceId") ?? store.localDeviceId
         let peers = withPeers ? GistSyncService.loadCachedPeers(excludingDeviceId: id) : []
         store.loadSynchronously(simulatedPeers: peers)
+        renderQuotaPanels(store, outDir)
         if !store.quotaGroups.isEmpty {
             render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
                    width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/quota-board.png")
@@ -72,6 +105,7 @@ enum SnapshotRenderer {
         try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         let store = UsageStore(autoStart: false)
         store.loadSynchronously()
+        renderQuotaPanels(store, outDir)
 
         for dark in [false, true] {
             let tag = dark ? "dark" : "light"
@@ -85,11 +119,16 @@ enum SnapshotRenderer {
         store.boardGooglePool = .partner
         render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
                width: 695, height: nil, dark: true, path: "\(outDir)/quotas-partner-small.png")
-        store.boardGooglePool = .gemini
+        store.selectedTrend = QuotaSlot(pool: .partner, period: .weekly)
+        render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
+               width: 695, height: nil, dark: true, path: "\(outDir)/quotas-partner-trend-small.png")
+        store.selectedTrend = nil
+        store.preferredGooglePool = nil
 
         // Built-in fixture with a weekly-only Codex plan and two resets on the same date.
         let overlapping = UsageStore(autoStart: false)
         overlapping.overview = .placeholder
+        overlapping.boardGooglePool = .gemini
         render(QuotaBoard(store: overlapping, compact: true).padding(13).background(Palette.canvas),
                width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/quotas-same-day.png")
 

@@ -11,10 +11,10 @@ struct ProgressNotice: View {
                 store.openProgress(pool: cycle.pool, period: cycle.period, reset: cycle.reset, openWindow: compact)
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "chart.line.downtrend.xyaxis").foregroundStyle(Palette.decrease)
+                    Image(systemName: "chart.line.downtrend.xyaxis").foregroundStyle(Color.pink)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(alert.title).font(.callout.weight(.semibold))
-                        Text("用到 \(alert.latest.id)% 时，\(alert.metric)少 \(alert.decline)")
+                        Text("同样用到 \(alert.latest.id)% 时，\(alert.metric)少 \(alert.decline)")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
@@ -22,7 +22,7 @@ struct ProgressNotice: View {
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 9)
-                .background(Palette.decrease.opacity(0.085), in: RoundedRectangle(cornerRadius: 10))
+                .background(Color.pink.opacity(0.085), in: RoundedRectangle(cornerRadius: 10))
             }
             .buttonStyle(NavigationRowStyle())
             .help(alert.message)
