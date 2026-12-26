@@ -1,0 +1,1999 @@
+import Darwin
+import Foundation
+import SQLite3
+
+// MARK: - Pricing Resolver
+
+struct ModelRate {
+    var input: Double
+    var cachedInput: Double
+    var cacheWrite: Double
+    var output: Double
+}
+
+final class PricingResolver {
+    private var defaultRate = ModelRate(input: 2.50, cachedInput: 0.25, cacheWrite: 3.125, output: 10.00)
+    private var models: [String: ModelRate] = [:]
+
+    init() {
+        reload()
+    }
+
+    func reload() {
+        let userPluginPath = NSString(string: "~/.gemini/config/plugins/token-usage-monitor/pricing.json").expandingTildeInPath
+        var data: Data?
+        if FileManager.default.fileExists(atPath: userPluginPath) {
+            data = try? Data(contentsOf: URL(fileURLWithPath: userPluginPath))
+        }
+        if data == nil, let bundleURL = Bundle.main.url(forResource: "pricing", withExtension: "json") {
+            data = try? Data(contentsOf: bundleURL)
+        }
+        guard let raw = data,
+              let json = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+            return
+        }
+        if let defDict = json["default"] as? [String: Any] {
+            defaultRate = Self.parseRate(defDict, fallback: defaultRate)
+        }
+        if let mDict = json["models"] as? [String: [String: Any]] {
+            var next: [String: ModelRate] = [:]
+            for (k, v) in mDict {
+                next[k.lowercased()] = Self.parseRate(v, fallback: defaultRate)
+            }
+            models = next
+        }
+    }
+
+    private static func parseRate(_ d: [String: Any], fallback: ModelRate) -> ModelRate {
+        let inp = (d["input"] as? NSNumber)?.doubleValue ?? fallback.input
+        let cr = (d["cached_input"] as? NSNumber)?.doubleValue ?? (inp * 0.1)
+        let cw = (d["cache_write"] as? NSNumber)?.doubleValue ?? inp
+        let out = (d["output"] as? NSNumber)?.doubleValue ?? fallback.output
+        return ModelRate(input: inp, cachedInput: cr, cacheWrite: cw, output: out)
+    }
+
+    func rate(for modelName: String) -> ModelRate {
+        let m = modelName.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if m.isEmpty { return defaultRate }
+        if let exact = models[m] { return exact }
+        var bestKey = ""
+        var bestRate: ModelRate?
+        for (k, r) in models {
+            if m.contains(k) && k.count > bestKey.count {
+                bestKey = k
+                bestRate = r
+            }
+        }
+        return bestRate ?? defaultRate
+    }
+
+    func estimate(model: String, uncachedIn: Int64, cacheRead: Int64, cacheWrite: Int64, output: Int64) -> (cost: Double, savings: Double) {
+        let r = rate(for: model)
+        let cost = (
+            Double(uncachedIn) * r.input +
+            Double(cacheRead) * r.cachedInput +
+            Double(cacheWrite) * r.cacheWrite +
+            Double(output) * r.output
+        ) / 1_000_000.0
+        let writeSurcharge = max(0.0, r.cacheWrite - r.input) * Double(cacheWrite) / 1_000_000.0
+        let readDiscount = max(0.0, r.input - r.cachedInput) * Double(cacheRead) / 1_000_000.0
+        let savings = max(0.0, readDiscount - writeSurcharge)
+        return (cost, savings)
+    }
+}
+
+// MARK: - Core Collector Engine
+
+final class UsageCollectorEngine: @unchecked Sendable {
+    private struct FileCacheRecord: Codable {
+        let mtimeInterval: TimeInterval
+        let fileSize: UInt64
+        let parsed: ParsedSessionFile
+    }
+
+    private struct CodexThreadMeta {
+        let title: String
+        let cwd: String
+        let gitBranch: String
+        let model: String
+    }
+
+    private struct AgyConvMeta {
+        let title: String
+        let workspaceUris: String
+        let source: String
+        let parentId: String
+        let nestingDepth: Int
+    }
+
+    private static let cacheVersion = 6
+    private var fileCache: [String: FileCacheRecord] = [:]
+    private let pricing = PricingResolver()
+    private let isoFormatterFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private let isoFormatterBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private let uuidRegex = try! NSRegularExpression(
+        pattern: "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+        options: [.caseInsensitive]
+    )
+
+    private struct PersistedAgyBucketPoint: Codable {
+        let bucketId: String // "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"
+        let timestamp: Date
+        let planType: String
+        let usedPercent: Double
+        let windowMinutes: Int
+        let resetsAt: Date
+    }
+
+    private static var diskCacheURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent("TokenUsageMonitor/parse-cache-v\(cacheVersion).json")
+    }
+
+    private static var agyQuotaHistoryURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent("TokenUsageMonitor/agy-quota-history-v2.json")
+    }
+
+    static func isAgyPartnerModel(_ model: String) -> Bool {
+        let m = model.lowercased()
+        return m.contains("claude") || m.contains("gpt") || m.contains("sonnet")
+            || m.contains("opus") || m.contains("haiku") || m.contains("o1-")
+            || m.contains("o3-") || m.contains("o4-")
+    }
+
+    init() {
+        loadDiskCache()
+    }
+
+    private func loadDiskCache() {
+        guard let data = try? Data(contentsOf: Self.diskCacheURL),
+              let decoded = try? JSONDecoder().decode([String: FileCacheRecord].self, from: data) else {
+            return
+        }
+        fileCache = decoded
+    }
+
+    private func saveDiskCache() {
+        let url = Self.diskCacheURL
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(fileCache) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func parseISODate(_ raw: Any?, fallback: Date) -> Date {
+        if let num = raw as? NSNumber {
+            let v = num.doubleValue
+            if v > 0 {
+                return Date(timeIntervalSince1970: v > 1e11 ? v / 1000.0 : v)
+            }
+        }
+        if let s = raw as? String, !s.isEmpty {
+            if let d = isoFormatterFractional.date(from: s) { return d }
+            if let d = isoFormatterBasic.date(from: s) { return d }
+        }
+        return fallback
+    }
+
+    static func normalizeProject(_ rawPath: String) -> (short: String, full: String) {
+        var p = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.isEmpty { return ("未关联项目", "") }
+
+        if p.hasPrefix("["),
+           let d = p.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: d) as? [String],
+           let first = arr.first {
+            p = first
+        }
+        if p.hasPrefix("file://") {
+            if let url = URL(string: p) {
+                p = url.path
+            } else {
+                p = String(p.dropFirst("file://".count)).removingPercentEncoding ?? p
+            }
+        } else {
+            p = p.removingPercentEncoding ?? p
+        }
+        while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+        if p.isEmpty { return ("未关联项目", "") }
+
+        if p.range(of: #"^(/private)?/tmp/gr-[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil {
+            return ("Gemini 代码评审", "/tmp/gr-*")
+        }
+        // Codex desktop auto-creates one folder per ad-hoc chat: ~/Documents/Codex/<yyyy-mm-dd>/<slug>
+        if p.range(of: #"/Documents/Codex/\d{4}-\d{2}-\d{2}(/|$)"#, options: .regularExpression) != nil {
+            return ("Codex 临时对话", "~/Documents/Codex/<日期>/*")
+        }
+        if p.contains("/.gemini/antigravity/brain/") && p.hasSuffix("/scratch") {
+            return ("未关联项目", "")
+        }
+        if p.hasSuffix("/.gemini/antigravity/scratch") {
+            return ("Antigravity Scratch", "~/.gemini/antigravity/scratch")
+        }
+
+        let home = NSHomeDirectory()
+        if p == home { return ("主目录", "~") }
+        let displayPath = p.hasPrefix(home) ? "~" + String(p.dropFirst(home.count)) : p
+        let parts = p.split(separator: "/").map(String.init)
+        guard let last = parts.last else { return ("根目录", displayPath) }
+
+        let genericLeafs: Set<String> = ["work", "src", "main", "master", "app", "repo", "trunk"]
+        if parts.count >= 2 && genericLeafs.contains(last.lowercased()) {
+            return ("\(parts[parts.count - 2])/\(last)", displayPath)
+        } else if parts.count >= 3 && parts[parts.count - 2].lowercased() == "work" {
+            return ("\(parts[parts.count - 3])/\(last)", displayPath)
+        }
+        return (last, displayPath)
+    }
+
+    // MARK: File Enumeration & Incremental Parsing
+
+    private func findJsonlFiles(in rootDir: String) -> [String] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootDir),
+              let enumerator = fm.enumerator(
+                at: URL(fileURLWithPath: rootDir),
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+        var results: [String] = []
+        for case let fileURL as URL in enumerator {
+            if fileURL.pathExtension == "jsonl" {
+                results.append(fileURL.path)
+            }
+        }
+        return results.sorted()
+    }
+
+    private func findAgyTranscripts(in agyHome: String) -> [String] {
+        let brainPath = (agyHome as NSString).appendingPathComponent("brain")
+        let fm = FileManager.default
+        guard let convDirs = try? fm.contentsOfDirectory(atPath: brainPath) else { return [] }
+        var results: [String] = []
+        for cid in convDirs {
+            let tf = ((brainPath as NSString)
+                .appendingPathComponent(cid) as NSString)
+                .appendingPathComponent(".system_generated/logs/transcript.jsonl")
+            if fm.fileExists(atPath: tf) {
+                results.append(tf)
+            }
+        }
+        return results.sorted()
+    }
+
+    private func extractUUID(from text: String) -> String? {
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        if let match = uuidRegex.firstMatch(in: text, options: [], range: range) {
+            return ns.substring(with: match.range(at: 1))
+        }
+        return nil
+    }
+
+    private static let needleTokenUsageRecord = Data("\"token_usage_record\"".utf8)
+    private static let needleTokenCount = Data("\"token_count\"".utf8)
+    private static let needleTurnContext = Data("\"turn_context\"".utf8)
+    private static let needleSessionMeta = Data("\"session_meta\"".utf8)
+    private static let needleResponseItem = Data("\"response_item\"".utf8)
+    private static let needleUserMessage = Data("\"user_message\"".utf8)
+    private static let needleInputTokens = Data("\"input_tokens\"".utf8)
+    private static let needleUserInput = Data("\"USER_INPUT\"".utf8)
+
+    private static func extractCleanCodexPrompt(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let skipPrefixes = [
+            "# AGENTS.md", "<INSTRUCTIONS", "<environment_context",
+            "<permissions", "<user_instructions", "<subagent_notification",
+            "<system", "<collaboration_mode"
+        ]
+        for pref in skipPrefixes where trimmed.hasPrefix(pref) {
+            return nil
+        }
+        for line in trimmed.components(separatedBy: .newlines) {
+            let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !clean.hasPrefix("<") && !clean.hasPrefix("```") {
+                return String(clean.prefix(60))
+            }
+        }
+        return nil
+    }
+
+    static func isAutomatedSession(isSubagent: Bool, project: String, title: String, model: String) -> Bool {
+        if isSubagent { return true }
+        if project == "Gemini 代码评审" { return true }
+        if model.lowercased().contains("auto-review") { return true }
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t == "Guardian review"
+            || t.hasPrefix("只读纯文本代码审查")
+            || t.hasPrefix("你是独立代码审查员")
+            || t.hasPrefix("直接给结论，禁止调用工具") {
+            return true
+        }
+        return false
+    }
+
+    /// Fast byte-level newline scanner avoiding expensive Unicode grapheme segmentation on multi-MB JSONL lines.
+    private static func scanJSONLLines(atPath path: String, handler: (Data) -> Void) {
+        guard let fileData = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe]) else {
+            return
+        }
+        fileData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let count = rawBuf.count
+            var lineStart = 0
+            var i = 0
+            while i < count {
+                if base[i] == 0x0A { // '\n'
+                    var len = i - lineStart
+                    if len > 0 && base[lineStart + len - 1] == 0x0D { len -= 1 }
+                    if len > 2 {
+                        let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: lineStart)), count: len, deallocator: .none)
+                        handler(slice)
+                    }
+                    lineStart = i + 1
+                }
+                i += 1
+            }
+            if lineStart < count {
+                var len = count - lineStart
+                if len > 0 && base[lineStart + len - 1] == 0x0D { len -= 1 }
+                if len > 2 {
+                    let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: lineStart)), count: len, deallocator: .none)
+                    handler(slice)
+                }
+            }
+        }
+    }
+
+    private func parseCodexFile(path: String, sourceTag: String, mtime: Date) -> ParsedSessionFile {
+        let baseName = (path as NSString).lastPathComponent
+        var sessionId = extractUUID(from: baseName) ?? (baseName as NSString).deletingPathExtension
+        var cwd = ""
+        var gitBranch = ""
+        var currentModel = ""
+        var firstSnippet = ""
+        var contextWindow: Int64 = 0
+        var latestRL: RateLimitSnapshot?
+
+        var turEvents: [UsageEvent] = []
+        var tcEvents: [UsageEvent] = []
+        var quotaSamples: [QuotaSamplePoint] = []
+        var prevTcTotal: Int64 = 0
+
+        Self.scanJSONLLines(atPath: path) { lineData in
+            let needPrompt = firstSnippet.isEmpty
+                && (lineData.range(of: Self.needleResponseItem) != nil || lineData.range(of: Self.needleUserMessage) != nil)
+            if !needPrompt
+                && lineData.range(of: Self.needleTokenUsageRecord) == nil
+                && lineData.range(of: Self.needleTokenCount) == nil
+                && lineData.range(of: Self.needleTurnContext) == nil
+                && lineData.range(of: Self.needleSessionMeta) == nil {
+                return
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                return
+            }
+            let otype = obj["type"] as? String ?? ""
+            let evDate = self.parseISODate(obj["timestamp"], fallback: mtime)
+            let payload = obj["payload"] as? [String: Any]
+
+            if firstSnippet.isEmpty {
+                if otype == "event_msg", let p = payload, (p["type"] as? String) == "user_message",
+                   let msg = p["message"] as? String,
+                   let clean = Self.extractCleanCodexPrompt(msg) {
+                    firstSnippet = clean
+                } else if otype == "response_item", let p = payload, (p["role"] as? String) == "user",
+                          let items = p["content"] as? [[String: Any]] {
+                    for it in items {
+                        if let txt = it["text"] as? String, let clean = Self.extractCleanCodexPrompt(txt) {
+                            firstSnippet = clean
+                            break
+                        }
+                    }
+                }
+            }
+
+            if otype == "session_meta", let p = payload {
+                if let sid = p["id"] as? String, !sid.isEmpty { sessionId = sid }
+                if let c = p["cwd"] as? String, !c.isEmpty, cwd.isEmpty { cwd = c }
+                if let git = p["git"] as? [String: Any], let br = git["branch"] as? String, !br.isEmpty, gitBranch.isEmpty {
+                    gitBranch = br
+                }
+            } else if otype == "turn_context", let p = payload {
+                if let m = p["model"] as? String, !m.isEmpty { currentModel = m }
+                if let c = p["cwd"] as? String, !c.isEmpty, cwd.isEmpty { cwd = c }
+            } else if otype == "token_usage_record", let p = payload, let u = p["usage"] as? [String: Any] {
+                let model = (p["model"] as? String) ?? (currentModel.isEmpty ? "codex-unknown" : currentModel)
+                let rawIn = (u["input_tokens"] as? NSNumber)?.int64Value ?? 0
+                let cRead = (u["cached_input_tokens"] as? NSNumber)?.int64Value ?? 0
+                let cWrite = (u["cache_write_input_tokens"] as? NSNumber)?.int64Value ?? 0
+                let rawOut = (u["output_tokens"] as? NSNumber)?.int64Value ?? 0
+                let reasoning = (u["reasoning_output_tokens"] as? NSNumber)?.int64Value ?? 0
+
+                let uncachedIn = max(0, rawIn - cRead - cWrite)
+                let totalIn = uncachedIn + cRead + cWrite
+                if totalIn + rawOut > 0 {
+                    turEvents.append(UsageEvent(
+                        timestamp: evDate,
+                        model: model,
+                        uncachedInput: uncachedIn,
+                        cacheRead: cRead,
+                        cacheWrite: cWrite,
+                        output: rawOut,
+                        reasoning: reasoning,
+                        contextSize: totalIn + rawOut
+                    ))
+                }
+            } else if otype == "event_msg", let p = payload, (p["type"] as? String) == "token_count" {
+                var stepDeltaTok: Int64 = 0
+                var stepFactors: [Double] = [0, 0, 0, 0]
+                let activeModel = currentModel.isEmpty ? "codex-unknown" : currentModel
+
+                if let info = p["info"] as? [String: Any] {
+                    let cw = (info["model_context_window"] as? NSNumber)?.int64Value ?? 0
+                    if cw > contextWindow { contextWindow = cw }
+                    if let totU = info["total_token_usage"] as? [String: Any],
+                       let lastU = info["last_token_usage"] as? [String: Any] {
+                        let totVal = (totU["total_tokens"] as? NSNumber)?.int64Value ?? 0
+                        if totVal > prevTcTotal {
+                            prevTcTotal = totVal
+                            let rawIn = (lastU["input_tokens"] as? NSNumber)?.int64Value ?? 0
+                            let cRead = (lastU["cached_input_tokens"] as? NSNumber)?.int64Value ?? 0
+                            let cWrite = (lastU["cache_write_input_tokens"] as? NSNumber)?.int64Value ?? 0
+                            let rawOut = (lastU["output_tokens"] as? NSNumber)?.int64Value ?? 0
+                            let reasoning = (lastU["reasoning_output_tokens"] as? NSNumber)?.int64Value ?? 0
+                            let uncachedIn = max(0, rawIn - cRead - cWrite)
+                            let totalIn = uncachedIn + cRead + cWrite
+                            if totalIn + rawOut > 0 {
+                                stepDeltaTok = totalIn + rawOut
+                                stepFactors = [Double(uncachedIn), Double(cRead), Double(cWrite), Double(rawOut)]
+                                tcEvents.append(UsageEvent(
+                                    timestamp: evDate,
+                                    model: activeModel,
+                                    uncachedInput: uncachedIn,
+                                    cacheRead: cRead,
+                                    cacheWrite: cWrite,
+                                    output: rawOut,
+                                    reasoning: reasoning,
+                                    contextSize: totalIn + rawOut
+                                ))
+                            }
+                        }
+                    }
+                }
+
+                if let rl = p["rate_limits"] as? [String: Any] {
+                    let planType = (rl["plan_type"] as? String) ?? "pro"
+                    let prim = Self.parseRLWindow(rl["primary"] as? [String: Any])
+                    let sec = Self.parseRLWindow(rl["secondary"] as? [String: Any])
+                    if prim != nil || sec != nil {
+                        latestRL = RateLimitSnapshot(
+                            observedAt: evDate,
+                            planType: planType,
+                            limitName: (rl["limit_name"] as? String) ?? "",
+                            primary: prim,
+                            secondary: sec
+                        )
+                    }
+                    if let pw = prim, let resetDate = pw.resetsAt {
+                        quotaSamples.append(QuotaSamplePoint(
+                            timestamp: evDate,
+                            planType: planType,
+                            usedPercent: pw.usedPercent,
+                            windowMinutes: pw.windowMinutes,
+                            resetsAt: resetDate,
+                            deltaTokens: stepDeltaTok,
+                            deltaCostFactors: stepFactors,
+                            model: activeModel
+                        ))
+                    }
+                }
+            }
+        }
+
+        return ParsedSessionFile(
+            provider: "codex",
+            sourceTag: sourceTag,
+            sessionId: sessionId,
+            filePath: path,
+            fileMtime: mtime,
+            cwd: cwd,
+            gitBranch: gitBranch,
+            firstUserSnippet: firstSnippet,
+            defaultModel: currentModel,
+            contextWindow: contextWindow,
+            rateLimit: latestRL,
+            quotaSamples: quotaSamples,
+            events: turEvents.isEmpty ? tcEvents : turEvents
+        )
+    }
+
+    private static func parseRLWindow(_ d: [String: Any]?) -> RateLimitWindowInfo? {
+        guard let d = d else { return nil }
+        let pct = (d["used_percent"] as? NSNumber)?.doubleValue ?? 0.0
+        let wMin = (d["window_minutes"] as? NSNumber)?.intValue ?? 0
+        var resetDate: Date?
+        if let rEpoch = (d["resets_at"] as? NSNumber)?.doubleValue, rEpoch > 0 {
+            resetDate = Date(timeIntervalSince1970: rEpoch)
+        }
+        return RateLimitWindowInfo(usedPercent: pct, windowMinutes: wMin, resetsAt: resetDate)
+    }
+
+    private func parseAgyFile(path: String, sourceTag: String, mtime: Date) -> ParsedSessionFile {
+        // .../<agyHome>/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+        let convDir = (((path as NSString).deletingLastPathComponent as NSString)
+            .deletingLastPathComponent as NSString)
+            .deletingLastPathComponent
+        let sessionId = (convDir as NSString).lastPathComponent
+
+        var firstSnippet = ""
+        var defaultModel = ""
+        var stepMap: [Int: UsageEvent] = [:]
+        var fallbackSeq = 1_000_000
+
+        Self.scanJSONLLines(atPath: path) { lineData in
+            let hasInputTok = lineData.range(of: Self.needleInputTokens) != nil
+            let needSnippet = firstSnippet.isEmpty && lineData.range(of: Self.needleUserInput) != nil
+            if !hasInputTok && !needSnippet { return }
+
+            guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                return
+            }
+
+            if firstSnippet.isEmpty, (obj["type"] as? String) == "USER_INPUT", let rawC = obj["content"] as? String {
+                var body = rawC
+                if let r1 = body.range(of: "<USER_REQUEST>"), let r2 = body.range(of: "</USER_REQUEST>"), r1.upperBound < r2.lowerBound {
+                    body = String(body[r1.upperBound..<r2.lowerBound])
+                }
+                if let firstLine = body.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first, !firstLine.isEmpty {
+                    firstSnippet = String(firstLine.prefix(60))
+                }
+            }
+
+            let inTok = (obj["input_tokens"] as? NSNumber)?.int64Value ?? 0
+            let crTok = (obj["cache_read_tokens"] as? NSNumber)?.int64Value ?? 0
+            let cwTok = (obj["cache_write_tokens"] as? NSNumber)?.int64Value ?? 0
+            let outTok = (obj["output_tokens"] as? NSNumber)?.int64Value ?? 0
+            let thinkTok = (obj["thinking_tokens"] as? NSNumber)?.int64Value ?? 0
+
+            if inTok + crTok + cwTok + outTok <= 0 { return }
+
+            let evDate = self.parseISODate(obj["created_at"] ?? obj["timestamp"], fallback: mtime)
+            let model = (obj["model"] as? String) ?? (defaultModel.isEmpty ? "antigravity-unknown" : defaultModel)
+            defaultModel = model
+
+            let key: Int
+            if let sIdx = (obj["step_index"] as? NSNumber)?.intValue {
+                key = sIdx
+            } else {
+                fallbackSeq += 1
+                key = fallbackSeq
+            }
+
+            let totalIn = inTok + crTok + cwTok
+            stepMap[key] = UsageEvent(
+                timestamp: evDate,
+                model: model,
+                uncachedInput: inTok,
+                cacheRead: crTok,
+                cacheWrite: cwTok,
+                output: outTok,
+                reasoning: thinkTok,
+                contextSize: totalIn + outTok
+            )
+        }
+
+        let orderedEvents = stepMap.keys.sorted().compactMap { stepMap[$0] }
+        return ParsedSessionFile(
+            provider: "antigravity",
+            sourceTag: sourceTag,
+            sessionId: sessionId,
+            filePath: path,
+            fileMtime: mtime,
+            cwd: "",
+            gitBranch: "",
+            firstUserSnippet: firstSnippet,
+            defaultModel: defaultModel,
+            contextWindow: 1_000_000,
+            rateLimit: nil,
+            quotaSamples: [],
+            events: orderedEvents
+        )
+    }
+
+    // MARK: Read-Only SQLite Metadata Readers
+
+    private func loadCodexSQLiteMeta(homes: [String]) -> [String: CodexThreadMeta] {
+        var result: [String: CodexThreadMeta] = [:]
+        let fm = FileManager.default
+        for home in homes {
+            guard let items = try? fm.contentsOfDirectory(atPath: home) else { continue }
+            let stateDBs = items.filter { $0.hasPrefix("state_") && $0.hasSuffix(".sqlite") }.sorted()
+            for dbName in stateDBs {
+                let dbPath = (home as NSString).appendingPathComponent(dbName)
+                var db: OpaquePointer?
+                if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db = db {
+                    sqlite3_busy_timeout(db, 1000)
+                    let sql = "SELECT id, title, cwd, git_branch, model FROM threads;"
+                    var stmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt {
+                        while sqlite3_step(stmt) == SQLITE_ROW {
+                            let tid = Self.colString(stmt, 0)
+                            if tid.isEmpty { continue }
+                            result[tid] = CodexThreadMeta(
+                                title: Self.colString(stmt, 1),
+                                cwd: Self.colString(stmt, 2),
+                                gitBranch: Self.colString(stmt, 3),
+                                model: Self.colString(stmt, 4)
+                            )
+                        }
+                        sqlite3_finalize(stmt)
+                    }
+                    sqlite3_close(db)
+                } else if let db = db {
+                    sqlite3_close(db)
+                }
+            }
+        }
+        return result
+    }
+
+    private func loadAgySQLiteMeta(homes: [(path: String, tag: String)]) -> [String: AgyConvMeta] {
+        var result: [String: AgyConvMeta] = [:]
+        for (home, defaultTag) in homes {
+            let dbPath = (home as NSString).appendingPathComponent("conversation_summaries.db")
+            if !FileManager.default.fileExists(atPath: dbPath) { continue }
+            var db: OpaquePointer?
+            if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db = db {
+                sqlite3_busy_timeout(db, 1000)
+                let sql = "SELECT conversation_id, title, workspace_uris, source, parent_conversation_id, nesting_depth FROM conversation_summaries;"
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt {
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let cid = Self.colString(stmt, 0)
+                        if cid.isEmpty { continue }
+                        let prev = result[cid]
+                        let title = Self.colString(stmt, 1)
+                        let ws = Self.colString(stmt, 2)
+                        let src = Self.colString(stmt, 3)
+                        let pid = Self.colString(stmt, 4)
+                        let depth = Int(sqlite3_column_int(stmt, 5))
+                        result[cid] = AgyConvMeta(
+                            title: title.isEmpty ? (prev?.title ?? "") : title,
+                            workspaceUris: ws.isEmpty ? (prev?.workspaceUris ?? "") : ws,
+                            source: src.isEmpty ? (prev?.source ?? defaultTag) : src,
+                            parentId: pid.isEmpty ? (prev?.parentId ?? "") : pid,
+                            nestingDepth: max(depth, prev?.nestingDepth ?? 0)
+                        )
+                    }
+                    sqlite3_finalize(stmt)
+                }
+                sqlite3_close(db)
+            } else if let db = db {
+                sqlite3_close(db)
+            }
+        }
+        return result
+    }
+
+    private static func colString(_ stmt: OpaquePointer, _ idx: Int32) -> String {
+        guard let cStr = sqlite3_column_text(stmt, idx) else { return "" }
+        return String(cString: cStr).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: Scan (file IO, cached & parallel)
+
+    func scan(forceReloadAll: Bool = false) -> ScanResult {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        if forceReloadAll { fileCache.removeAll() }
+        pricing.reload()
+
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let codexHome = (home as NSString).appendingPathComponent(".codex")
+        let ducxHome = (home as NSString).appendingPathComponent(".ducxMax")
+
+        struct Candidate {
+            let path: String
+            let tag: String
+            let isCodex: Bool
+            let mtime: Date
+            let size: UInt64
+        }
+
+        var candidates: [Candidate] = []
+        let codexRoots: [(String, String)] = [
+            ((codexHome as NSString).appendingPathComponent("sessions"), "codex"),
+            ((codexHome as NSString).appendingPathComponent("archived_sessions"), "codex-archived"),
+            ((codexHome as NSString).appendingPathComponent("ducxMax_history_archive"), "ducxMax-archive"),
+            ((ducxHome as NSString).appendingPathComponent("sessions"), "ducxMax")
+        ]
+        for (dir, tag) in codexRoots {
+            for fp in findJsonlFiles(in: dir) {
+                guard let attrs = try? fm.attributesOfItem(atPath: fp),
+                      let mtime = attrs[.modificationDate] as? Date,
+                      let size = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
+                candidates.append(Candidate(path: fp, tag: tag, isCodex: true, mtime: mtime, size: size))
+            }
+        }
+        let agyHomes: [(path: String, tag: String)] = [
+            ((home as NSString).appendingPathComponent(".gemini/antigravity"), "agy-desktop"),
+            ((home as NSString).appendingPathComponent(".gemini/antigravity-cli"), "agy-cli")
+        ]
+        for (dir, tag) in agyHomes {
+            for fp in findAgyTranscripts(in: dir) {
+                guard let attrs = try? fm.attributesOfItem(atPath: fp),
+                      let mtime = attrs[.modificationDate] as? Date,
+                      let size = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
+                candidates.append(Candidate(path: fp, tag: tag, isCodex: false, mtime: mtime, size: size))
+            }
+        }
+
+        // Parse only changed files, in parallel
+        var results = [ParsedSessionFile?](repeating: nil, count: candidates.count)
+        var stale: [Int] = []
+        for (i, c) in candidates.enumerated() {
+            if let hit = fileCache[c.path], hit.mtimeInterval == c.mtime.timeIntervalSince1970, hit.fileSize == c.size {
+                results[i] = hit.parsed
+            } else {
+                stale.append(i)
+            }
+        }
+        if !stale.isEmpty {
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: stale.count) { k in
+                let c = candidates[stale[k]]
+                let parsed = c.isCodex
+                    ? self.parseCodexFile(path: c.path, sourceTag: c.tag, mtime: c.mtime)
+                    : self.parseAgyFile(path: c.path, sourceTag: c.tag, mtime: c.mtime)
+                lock.lock()
+                results[stale[k]] = parsed
+                lock.unlock()
+            }
+        }
+
+        var nextCache: [String: FileCacheRecord] = [:]
+        var codexByUid: [String: ParsedSessionFile] = [:]
+        var agyByUid: [String: ParsedSessionFile] = [:]
+        for (i, c) in candidates.enumerated() {
+            guard let parsed = results[i] else { continue }
+            nextCache[c.path] = FileCacheRecord(mtimeInterval: c.mtime.timeIntervalSince1970, fileSize: c.size, parsed: parsed)
+            if c.isCodex {
+                if let prev = codexByUid[parsed.sessionId] {
+                    if parsed.events.count > prev.events.count || (parsed.events.count == prev.events.count && parsed.fileMtime > prev.fileMtime) {
+                        codexByUid[parsed.sessionId] = parsed
+                    }
+                } else {
+                    codexByUid[parsed.sessionId] = parsed
+                }
+            } else {
+                agyByUid[parsed.sessionId] = parsed
+            }
+        }
+        let changed = !stale.isEmpty || nextCache.count != fileCache.count
+        fileCache = nextCache
+        if changed { saveDiskCache() }
+
+        let codexMeta = loadCodexSQLiteMeta(homes: [codexHome, ducxHome])
+        let agyMeta = loadAgySQLiteMeta(homes: agyHomes)
+
+        var enriched: [EnrichedSession] = []
+        var latestRL: RateLimitSnapshot?
+
+        for (sid, s) in codexByUid {
+            if let rl = s.rateLimit, latestRL == nil || rl.observedAt >= latestRL!.observedAt {
+                latestRL = rl
+            }
+            let m = codexMeta[sid]
+            let cwd = !s.cwd.isEmpty ? s.cwd : (m?.cwd ?? "")
+            let (pShort, pFull) = Self.normalizeProject(cwd)
+            var rawTitle = Self.cleanTitle(m?.title ?? "")
+            if rawTitle.isEmpty { rawTitle = Self.cleanTitle(s.firstUserSnippet) }
+            let title = rawTitle.isEmpty ? "Codex · \(pShort)" : rawTitle
+            let br = !s.gitBranch.isEmpty ? s.gitBranch : (m?.gitBranch ?? "")
+            enriched.append(EnrichedSession(parsed: s, effectiveTag: s.sourceTag, title: title, project: pShort, projectPath: pFull, gitBranch: br, isSubagent: false))
+        }
+        for (sid, s) in agyByUid {
+            let m = agyMeta[sid]
+            let (pShort, pFull) = Self.normalizeProject(m?.workspaceUris ?? "")
+            let isCli = (m?.source.contains("CLI") == true) || s.sourceTag == "agy-cli"
+            let tag = isCli ? "agy-cli" : "agy-desktop"
+            var title = Self.cleanTitle(m?.title ?? "")
+            if title.isEmpty { title = Self.cleanTitle(s.firstUserSnippet) }
+            if title.isEmpty { title = isCli ? "Antigravity CLI 会话" : "Antigravity 会话" }
+            let isSub = !(m?.parentId ?? "").isEmpty || (m?.nestingDepth ?? 0) > 0
+            enriched.append(EnrichedSession(parsed: s, effectiveTag: tag, title: title, project: pShort, projectPath: pFull, gitBranch: "", isSubagent: isSub))
+        }
+
+        let quotaEst = computeQuotaEstimate(codexFiles: Array(codexByUid.values), latestRL: latestRL)
+        let agyFiles = Array(agyByUid.values)
+        let (agyGeminiRL, agyPartnerRL, agyHistory) = fetchAndRecordAgyQuotas()
+        let agy5hQE = computeAgyWindowEstimate(
+            agyFiles: agyFiles, window: agyGeminiRL?.primary,
+            bucketId: "gemini-5h", isPartnerPool: false, history: agyHistory
+        )
+        let agyWeekQE = computeAgyWindowEstimate(
+            agyFiles: agyFiles, window: agyGeminiRL?.secondary,
+            bucketId: "gemini-weekly", isPartnerPool: false, history: agyHistory
+        )
+        let partner5hQE = computeAgyWindowEstimate(
+            agyFiles: agyFiles, window: agyPartnerRL?.primary,
+            bucketId: "3p-5h", isPartnerPool: true, history: agyHistory
+        )
+        let partnerWeekQE = computeAgyWindowEstimate(
+            agyFiles: agyFiles, window: agyPartnerRL?.secondary,
+            bucketId: "3p-weekly", isPartnerPool: true, history: agyHistory
+        )
+        return ScanResult(
+            sessions: enriched,
+            rateLimit: latestRL,
+            quotaEstimate: quotaEst,
+            agyRateLimit: agyGeminiRL,
+            agyQuotaEstimate: agy5hQE,
+            agyWeeklyQuotaEstimate: agyWeekQE,
+            agyPartnerRateLimit: agyPartnerRL,
+            agyPartnerQuotaEstimate: partner5hQE,
+            agyPartnerWeeklyEstimate: partnerWeekQE,
+            elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        )
+    }
+
+    // MARK: Antigravity Dual-Pool (Gemini Native + Claude/GPT) × (5h + Weekly) Live Quota
+
+    private let historyLock = NSLock()
+
+    private func loadAgyQuotaHistory() -> [PersistedAgyBucketPoint] {
+        historyLock.lock()
+        defer { historyLock.unlock() }
+        guard let data = try? Data(contentsOf: Self.agyQuotaHistoryURL),
+              let decoded = try? JSONDecoder().decode([PersistedAgyBucketPoint].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func compactAgyHistory(_ pts: [PersistedAgyBucketPoint]) -> [PersistedAgyBucketPoint] {
+        var byBucket: [String: [PersistedAgyBucketPoint]] = [:]
+        for p in pts {
+            byBucket[p.bucketId, default: []].append(p)
+        }
+        var keptAll: [PersistedAgyBucketPoint] = []
+        for (_, stream) in byBucket {
+            let sorted = stream.sorted { $0.timestamp < $1.timestamp }
+            guard !sorted.isEmpty else { continue }
+            var kept: [PersistedAgyBucketPoint] = [sorted[0]]
+            for i in 1..<sorted.count {
+                let cur = sorted[i]
+                let prev = kept.last!
+                let isLast = (i == sorted.count - 1)
+                let newCycle = abs(cur.resetsAt.timeIntervalSince(prev.resetsAt)) > 60
+                let changed = abs(cur.usedPercent - prev.usedPercent) >= 0.02
+                let heartbeat = cur.timestamp.timeIntervalSince(prev.timestamp) >= 1800
+                if newCycle || changed || heartbeat {
+                    kept.append(cur)
+                } else if isLast {
+                    kept[kept.count - 1] = cur
+                }
+            }
+            keptAll.append(contentsOf: kept)
+        }
+        return keptAll.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private func recordAgySnapshotsIntoHistory(
+        gemini: RateLimitSnapshot?,
+        partner: RateLimitSnapshot?
+    ) -> [PersistedAgyBucketPoint] {
+        historyLock.lock()
+        defer { historyLock.unlock() }
+
+        var rawHistory: [PersistedAgyBucketPoint] = []
+        if let data = try? Data(contentsOf: Self.agyQuotaHistoryURL),
+           let decoded = try? JSONDecoder().decode([PersistedAgyBucketPoint].self, from: data) {
+            rawHistory = decoded
+        }
+        let preCount = rawHistory.count
+        var history = Self.compactAgyHistory(rawHistory)
+        var changed = (history.count != preCount)
+
+        func maybeAppend(bucketId: String, snap: RateLimitSnapshot?, win: RateLimitWindowInfo?) {
+            guard let snap, let win, let reset = win.resetsAt else { return }
+            let lastForBucket = history.last(where: { $0.bucketId == bucketId })
+            let shouldAppend: Bool = {
+                guard let last = lastForBucket else { return true }
+                if abs(last.resetsAt.timeIntervalSince(reset)) > 60 { return true }
+                if abs(last.usedPercent - win.usedPercent) >= 0.02 { return true }
+                return snap.observedAt.timeIntervalSince(last.timestamp) >= 1800
+            }()
+            if shouldAppend {
+                history.append(PersistedAgyBucketPoint(
+                    bucketId: bucketId,
+                    timestamp: snap.observedAt,
+                    planType: snap.planType,
+                    usedPercent: win.usedPercent,
+                    windowMinutes: win.windowMinutes,
+                    resetsAt: reset
+                ))
+                changed = true
+            }
+        }
+
+        maybeAppend(bucketId: "gemini-5h", snap: gemini, win: gemini?.primary)
+        maybeAppend(bucketId: "gemini-weekly", snap: gemini, win: gemini?.secondary)
+        maybeAppend(bucketId: "3p-5h", snap: partner, win: partner?.primary)
+        maybeAppend(bucketId: "3p-weekly", snap: partner, win: partner?.secondary)
+
+        if changed {
+            let cutoff = Date().addingTimeInterval(-30 * 86400)
+            history = Array(history.filter { $0.timestamp >= cutoff }.suffix(4000))
+            try? FileManager.default.createDirectory(at: Self.agyQuotaHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let encoded = try? JSONEncoder().encode(history) {
+                try? encoded.write(to: Self.agyQuotaHistoryURL, options: .atomic)
+            }
+        }
+        return history
+    }
+
+    private func fetchAndRecordAgyQuotas() -> (RateLimitSnapshot?, RateLimitSnapshot?, [PersistedAgyBucketPoint]) {
+        let live = queryLocalAgyDaemonQuotas()
+        if live.gemini != nil || live.partner != nil {
+            let history = recordAgySnapshotsIntoHistory(gemini: live.gemini, partner: live.partner)
+            return (live.gemini, live.partner, history)
+        }
+
+        // Fallback to last persisted buckets if Antigravity desktop client is currently closed
+        let history = loadAgyQuotaHistory()
+        func reconstruct(pId: String, sId: String, limitName: String) -> RateLimitSnapshot? {
+            let pLast = history.last(where: { $0.bucketId == pId })
+            let sLast = history.last(where: { $0.bucketId == sId })
+            guard pLast != nil || sLast != nil else { return nil }
+            let obs = max(pLast?.timestamp ?? .distantPast, sLast?.timestamp ?? .distantPast)
+            let plan = pLast?.planType ?? sLast?.planType ?? "Pro"
+            let pWin = pLast.map { RateLimitWindowInfo(usedPercent: $0.usedPercent, windowMinutes: $0.windowMinutes, resetsAt: $0.resetsAt) }
+            let sWin = sLast.map { RateLimitWindowInfo(usedPercent: $0.usedPercent, windowMinutes: $0.windowMinutes, resetsAt: $0.resetsAt) }
+            return RateLimitSnapshot(observedAt: obs, planType: plan, limitName: limitName, primary: pWin, secondary: sWin)
+        }
+        let gSnap = reconstruct(pId: "gemini-5h", sId: "gemini-weekly", limitName: "Gemini Models")
+        let pSnap = reconstruct(pId: "3p-5h", sId: "3p-weekly", limitName: "Claude and GPT models")
+        return (gSnap, pSnap, history)
+    }
+
+    /// Background non-blocking refresh via `agy usage --json` (updates both daemon cache and persisted history).
+    func refreshAgyQuotasViaCLIIfAvailable() -> Bool {
+        let home = NSHomeDirectory()
+        let candidates = [
+            (home as NSString).appendingPathComponent(".local/bin/agy"),
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy"
+        ]
+        guard let agyBin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return false
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: agyBin)
+        proc.arguments = ["usage", "--json"]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+
+        do {
+            try proc.run()
+        } catch {
+            return false
+        }
+
+        let deadline = Date().addingTimeInterval(6.0)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            return false
+        }
+        guard proc.terminationStatus == 0 else { return false }
+
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cmd = root["command"] as? [String: Any],
+              let cmdData = cmd["data"] as? [String: Any],
+              let groups = cmdData["groups"] as? [[String: Any]] else {
+            return false
+        }
+
+        let existingPlan = loadAgyQuotaHistory().last?.planType ?? "Pro"
+        let parsed = parseAgyQuotaGroups(groups, planType: existingPlan, now: Date())
+        if parsed.gemini != nil || parsed.partner != nil {
+            _ = recordAgySnapshotsIntoHistory(gemini: parsed.gemini, partner: parsed.partner)
+            return true
+        }
+        return false
+    }
+
+    private static func normalizeAgyPlanName(userStatus us: [String: Any]) -> String {
+        if let tier = us["userTier"] as? [String: Any] {
+            let tName = ((tier["name"] as? String) ?? (tier["id"] as? String) ?? "").lowercased()
+            if tName.contains("ultra") { return "Ultra" }
+            if tName.contains("enterprise") { return "Enterprise" }
+            if tName.contains("team") { return "Team" }
+            if tName.contains("pro") { return "Pro" }
+        }
+        let planInfo = (us["planStatus"] as? [String: Any])?["planInfo"] as? [String: Any]
+        return (planInfo?["planName"] as? String) ?? "Pro"
+    }
+
+    private func parseAgyQuotaGroups(
+        _ groups: [[String: Any]],
+        planType: String,
+        now: Date
+    ) -> (gemini: RateLimitSnapshot?, partner: RateLimitSnapshot?) {
+        var gem5h: RateLimitWindowInfo?
+        var gemWeek: RateLimitWindowInfo?
+        var p3p5h: RateLimitWindowInfo?
+        var p3pWeek: RateLimitWindowInfo?
+
+        for g in groups {
+            let gName = ((g["displayName"] as? String) ?? (g["name"] as? String) ?? "").lowercased()
+            let buckets = (g["buckets"] as? [[String: Any]]) ?? []
+            for b in buckets {
+                let bid = ((b["bucketId"] as? String) ?? (b["id"] as? String) ?? "").lowercased()
+                let winStr = ((b["window"] as? String) ?? "").lowercased()
+                let remNum = (b["remainingFraction"] as? NSNumber) ?? (b["remaining_fraction"] as? NSNumber)
+                let rem = remNum?.doubleValue ?? 1.0
+                let usedPct = max(0.0, min(100.0, (1.0 - rem) * 100.0))
+
+                let isWeekly = winStr == "weekly" || bid.hasSuffix("-weekly")
+                let wMin = isWeekly ? 10080 : 300
+                let rawReset = b["resetTime"] ?? b["reset_time"]
+                let resetDate = rawReset != nil
+                    ? parseISODate(rawReset, fallback: now.addingTimeInterval(Double(wMin * 60)))
+                    : nil
+                let info = RateLimitWindowInfo(usedPercent: usedPct, windowMinutes: wMin, resetsAt: resetDate)
+
+                let isPartner = bid.hasPrefix("3p-") || gName.contains("claude") || gName.contains("gpt")
+                if isPartner {
+                    if isWeekly { p3pWeek = info } else { p3p5h = info }
+                } else {
+                    if isWeekly { gemWeek = info } else { gem5h = info }
+                }
+            }
+        }
+
+        var gemSnap: RateLimitSnapshot?
+        if gem5h != nil || gemWeek != nil {
+            gemSnap = RateLimitSnapshot(
+                observedAt: now,
+                planType: planType,
+                limitName: "Gemini Models",
+                primary: gem5h ?? gemWeek,
+                secondary: gem5h != nil ? gemWeek : nil
+            )
+        }
+        var partSnap: RateLimitSnapshot?
+        if p3p5h != nil || p3pWeek != nil {
+            partSnap = RateLimitSnapshot(
+                observedAt: now,
+                planType: planType,
+                limitName: "Claude and GPT models",
+                primary: p3p5h ?? p3pWeek,
+                secondary: p3p5h != nil ? p3pWeek : nil
+            )
+        }
+        return (gemSnap, partSnap)
+    }
+
+    private func queryLocalAgyDaemonQuotas() -> (gemini: RateLimitSnapshot?, partner: RateLimitSnapshot?) {
+        let home = NSHomeDirectory()
+        let daemonDirs = [
+            (home as NSString).appendingPathComponent(".gemini/antigravity/daemon"),
+            (home as NSString).appendingPathComponent(".gemini/antigravity-cli/daemon")
+        ]
+        let fm = FileManager.default
+        var candidateFiles: [(path: String, mtime: Date)] = []
+        for dir in daemonDirs {
+            guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in names where name.hasSuffix(".json") {
+                let fp = (dir as NSString).appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: fp),
+                   let mtime = attrs[.modificationDate] as? Date {
+                    candidateFiles.append((fp, mtime))
+                }
+            }
+        }
+        candidateFiles.sort { $0.mtime > $1.mtime }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.timeoutIntervalForRequest = 1.2
+        sessionCfg.timeoutIntervalForResource = 1.5
+        let session = URLSession(configuration: sessionCfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        func postDaemonRPC(port: Int, csrf: String, method: String) -> [String: Any]? {
+            guard let url = URL(string: "http://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/\(method)") else {
+                return nil
+            }
+            var req = URLRequest(url: url, timeoutInterval: 1.2)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(csrf, forHTTPHeaderField: "x-codeium-csrf-token")
+            req.httpBody = Data("{}".utf8)
+
+            var responseData: Data?
+            let sem = DispatchSemaphore(value: 0)
+            session.dataTask(with: req) { data, resp, _ in
+                if ((resp as? HTTPURLResponse)?.statusCode ?? 0) == 200 {
+                    responseData = data
+                }
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 1.5)
+            guard let rData = responseData,
+                  let obj = try? JSONSerialization.jsonObject(with: rData) as? [String: Any] else {
+                return nil
+            }
+            return obj
+        }
+
+        for item in candidateFiles {
+            guard let raw = try? Data(contentsOf: URL(fileURLWithPath: item.path)),
+                  let info = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+                  let port = (info["httpPort"] as? NSNumber)?.intValue, port > 0,
+                  let csrf = info["csrfToken"] as? String, !csrf.isEmpty else {
+                continue
+            }
+            if let pid = (info["pid"] as? NSNumber)?.int32Value, pid > 0 {
+                if kill(pid, 0) != 0 && errno == ESRCH {
+                    continue
+                }
+            }
+
+            let now = Date()
+            let statusRoot = postDaemonRPC(port: port, csrf: csrf, method: "GetUserStatus")
+            let us = statusRoot?["userStatus"] as? [String: Any]
+            let planName = us.map(Self.normalizeAgyPlanName) ?? "Pro"
+
+            // Authoritative 4-bucket endpoint: RetrieveUserQuotaSummary (Gemini 5h/weekly + Claude&GPT 5h/weekly)
+            if let summaryRoot = postDaemonRPC(port: port, csrf: csrf, method: "RetrieveUserQuotaSummary") {
+                let inner = (summaryRoot["response"] as? [String: Any]) ?? summaryRoot
+                if let groups = inner["groups"] as? [[String: Any]], !groups.isEmpty {
+                    let parsed = parseAgyQuotaGroups(groups, planType: planName, now: now)
+                    if parsed.gemini != nil || parsed.partner != nil {
+                        return parsed
+                    }
+                }
+            }
+
+            // Legacy fallback if RetrieveUserQuotaSummary is absent on an older daemon
+            if let us {
+                let configs = ((us["cascadeModelConfigData"] as? [String: Any])?["clientModelConfigs"] as? [[String: Any]]) ?? []
+                var geminiBestUsed = -1.0
+                var geminiReset: Date?
+                var partnerBestUsed = -1.0
+                var partnerReset: Date?
+
+                for cfg in configs {
+                    let label = ((cfg["label"] as? String) ?? "").lowercased()
+                    guard let qi = cfg["quotaInfo"] as? [String: Any] else { continue }
+                    let rem = (qi["remainingFraction"] as? NSNumber)?.doubleValue ?? 1.0
+                    let usedPct = max(0.0, min(100.0, (1.0 - rem) * 100.0))
+                    let resetDate = qi["resetTime"] != nil ? parseISODate(qi["resetTime"], fallback: now.addingTimeInterval(18000)) : nil
+
+                    if label.contains("claude") || label.contains("gpt") {
+                        if usedPct > partnerBestUsed {
+                            partnerBestUsed = usedPct
+                            partnerReset = resetDate
+                        }
+                    } else if label.contains("gemini") || label.contains("orchestrator") {
+                        if usedPct > geminiBestUsed {
+                            geminiBestUsed = usedPct
+                            geminiReset = resetDate
+                        }
+                    }
+                }
+
+                let gSnap = geminiBestUsed >= 0 ? RateLimitSnapshot(
+                    observedAt: now, planType: planName, limitName: "Gemini Models",
+                    primary: RateLimitWindowInfo(usedPercent: geminiBestUsed, windowMinutes: 300, resetsAt: geminiReset),
+                    secondary: nil
+                ) : nil
+                let pSnap = partnerBestUsed >= 0 ? RateLimitSnapshot(
+                    observedAt: now, planType: planName, limitName: "Claude and GPT models",
+                    primary: RateLimitWindowInfo(usedPercent: partnerBestUsed, windowMinutes: 300, resetsAt: partnerReset),
+                    secondary: nil
+                ) : nil
+                if gSnap != nil || pSnap != nil {
+                    return (gSnap, pSnap)
+                }
+            }
+        }
+        return (nil, nil)
+    }
+
+    private func computeAgyWindowEstimate(
+        agyFiles: [ParsedSessionFile],
+        window pw: RateLimitWindowInfo?,
+        bucketId: String,
+        isPartnerPool: Bool,
+        history: [PersistedAgyBucketPoint]
+    ) -> QuotaTokenEstimate? {
+        guard let pw else { return nil }
+        let now = Date()
+        let totalPct = pw.effectiveUsedPercent(now: now)
+        let isWeekly = pw.windowMinutes >= 10080
+        let priorFloor: Double = {
+            if isPartnerPool { return isWeekly ? 0.67 : 0.335 }
+            return isWeekly ? 1.55 : 0.38
+        }()
+        let defaultTokPerUSD: Double = isPartnerPool ? 285_000.0 : 2_750_000.0
+
+        let poolEvents = agyFiles.flatMap(\.events).filter { ev in
+            Self.isAgyPartnerModel(ev.model) == isPartnerPool
+        }.sorted { $0.timestamp < $1.timestamp }
+
+        let bucketHistory = history.filter { $0.bucketId == bucketId }
+
+        func calibrateFromHistory(_ pts: [PersistedAgyBucketPoint]) -> (tokPerPct: Double, costPerPct: Double, span: Double)? {
+            guard pts.count >= 2 else { return nil }
+            var sumDP = 0.0
+            var sumTok: Int64 = 0
+            var sumCost = 0.0
+            for i in 1..<pts.count {
+                let p0 = pts[i - 1], p1 = pts[i]
+                let dt = p1.timestamp.timeIntervalSince(p0.timestamp)
+                let dp = p1.usedPercent - p0.usedPercent
+                guard dt > 0, dt <= 1800, dp > 0.05, abs(p1.resetsAt.timeIntervalSince(p0.resetsAt)) <= 600 else { continue }
+                let slice = poolEvents.filter { $0.timestamp > p0.timestamp && $0.timestamp <= p1.timestamp.addingTimeInterval(5) }
+                if slice.isEmpty { continue }
+                let sTok = slice.reduce(Int64(0)) { $0 + $1.totalTokens }
+                let sCost = slice.reduce(0.0) { acc, ev in
+                    acc + pricing.estimate(model: ev.model, uncachedIn: ev.uncachedInput, cacheRead: ev.cacheRead, cacheWrite: ev.cacheWrite, output: ev.output).cost
+                }
+                if sCost > 0 {
+                    sumDP += dp
+                    sumTok += sTok
+                    sumCost += sCost
+                }
+            }
+            guard sumDP >= 4.0, sumCost > 0, sumTok > 0 else { return nil }
+            return (Double(sumTok) / sumDP, sumCost / sumDP, sumDP)
+        }
+
+        // Idle / full-capacity rolling window (0% used, resetTime not yet started)
+        guard let activeReset = pw.resetsAt, activeReset > now else {
+            let histCost = poolEvents.suffix(40).reduce(0.0) { acc, ev in
+                acc + pricing.estimate(model: ev.model, uncachedIn: ev.uncachedInput, cacheRead: ev.cacheRead, cacheWrite: ev.cacheWrite, output: ev.output).cost
+            }
+            let histTok = poolEvents.suffix(40).reduce(Int64(0)) { $0 + $1.totalTokens }
+            let histCalls = poolEvents.suffix(40).reduce(0) { $0 + max(1, $1.callCount) }
+            let defaultAvgTokPerCall: Double = isPartnerPool ? 310_000.0 : 250_000.0
+            let avgTokPerCall = histCalls >= 3
+                ? min(1_500_000.0, max(30_000.0, Double(histTok) / Double(histCalls)))
+                : defaultAvgTokPerCall
+            let recentTokPerUSD = histCost > 0.05 ? (Double(histTok) / histCost) : defaultTokPerUSD
+            let cal = calibrateFromHistory(bucketHistory)
+            let cpp = cal?.costPerPct ?? priorFloor
+            let tpp = cpp * recentTokPerUSD
+            let fullTok = Int64((100.0 * tpp).rounded())
+            let estTurns = max(1, Int((Double(fullTok) / avgTokPerCall).rounded()))
+            return QuotaTokenEstimate(
+                totalUsedPercent: 0, localUsedPercent: 0, syncedPeersUsedPercent: 0, otherUsedPercent: 0,
+                localExactTokens: 0, localExactCostUSD: 0, syncedPeersExactTokens: 0,
+                otherEstimatedTokens: 0, otherEstimatedCostUSD: 0,
+                remainingEstimatedTokens: fullTok,
+                tokensPerPercent: Int64(tpp.rounded()),
+                costPerPercentUSD: cpp,
+                isSameCycleCalibrated: cal != nil,
+                estimatedRemainingTurns: estTurns
+            )
+        }
+
+        let winSec = TimeInterval(max(60, pw.windowMinutes) * 60)
+        let cycleStart = activeReset.addingTimeInterval(-winSec)
+
+        let activeEvents = poolEvents.filter { $0.timestamp >= cycleStart && $0.timestamp <= activeReset }
+        let localTok = activeEvents.reduce(Int64(0)) { $0 + $1.totalTokens }
+        let localCost = activeEvents.reduce(0.0) { acc, ev in
+            acc + pricing.estimate(model: ev.model, uncachedIn: ev.uncachedInput, cacheRead: ev.cacheRead, cacheWrite: ev.cacheWrite, output: ev.output).cost
+        }
+
+        let cycleTokPerUSD: Double = localCost > 0.05 ? (Double(localTok) / localCost) : defaultTokPerUSD
+
+        let activePts = bucketHistory.filter { abs($0.resetsAt.timeIntervalSince(activeReset)) <= 600 }
+        var slope = calibrateFromHistory(activePts)
+        var sameCycle = true
+        if slope == nil {
+            slope = calibrateFromHistory(bucketHistory)
+            sameCycle = false
+        }
+        if let rawSlope = slope {
+            slope = (rawSlope.costPerPct * cycleTokPerUSD, rawSlope.costPerPct, rawSlope.span)
+        }
+
+        if slope == nil && totalPct > 0 {
+            let baselineCostPerPct = max(priorFloor, localCost > 0 ? (localCost / totalPct) : priorFloor)
+            slope = (baselineCostPerPct * cycleTokPerUSD, baselineCostPerPct, 0)
+            sameCycle = false
+        }
+        if slope == nil {
+            slope = (priorFloor * cycleTokPerUSD, priorFloor, 0)
+            sameCycle = false
+        }
+
+        guard let s = slope, s.costPerPct > 0 else {
+            return QuotaTokenEstimate(
+                totalUsedPercent: totalPct, localUsedPercent: totalPct, syncedPeersUsedPercent: 0, otherUsedPercent: 0,
+                localExactTokens: localTok, localExactCostUSD: localCost, syncedPeersExactTokens: 0,
+                otherEstimatedTokens: nil, otherEstimatedCostUSD: nil, remainingEstimatedTokens: nil,
+                tokensPerPercent: nil, costPerPercentUSD: nil, isSameCycleCalibrated: false
+            )
+        }
+
+        let estLocalPct = min(totalPct, max(0, localCost / s.costPerPct))
+        let estOtherPct = max(0, totalPct - estLocalPct)
+        let otherTok = Int64((estOtherPct * s.tokPerPct).rounded())
+        let remTok = Int64((max(0, 100.0 - totalPct) * s.tokPerPct).rounded())
+        let sampleSlice = activeEvents.count >= 3 ? Array(activeEvents.suffix(40)) : Array(poolEvents.suffix(40))
+        let sliceTok = sampleSlice.reduce(Int64(0)) { $0 + $1.totalTokens }
+        let sliceCalls = sampleSlice.reduce(0) { $0 + max(1, $1.callCount) }
+        let fallbackAvgTok: Double = isPartnerPool ? 310_000.0 : 250_000.0
+        let avgTokPerCall = sliceCalls >= 3
+            ? min(1_500_000.0, max(30_000.0, Double(sliceTok) / Double(sliceCalls)))
+            : fallbackAvgTok
+        let estTurns = remTok > 0 ? max(1, Int((Double(remTok) / avgTokPerCall).rounded())) : 0
+
+        return QuotaTokenEstimate(
+            totalUsedPercent: totalPct,
+            localUsedPercent: estLocalPct,
+            syncedPeersUsedPercent: 0,
+            otherUsedPercent: estOtherPct,
+            localExactTokens: localTok,
+            localExactCostUSD: localCost,
+            syncedPeersExactTokens: 0,
+            otherEstimatedTokens: otherTok,
+            otherEstimatedCostUSD: estOtherPct * s.costPerPct,
+            remainingEstimatedTokens: remTok,
+            tokensPerPercent: Int64(s.tokPerPct.rounded()),
+            costPerPercentUSD: s.costPerPct,
+            isSameCycleCalibrated: sameCycle,
+            estimatedRemainingTurns: estTurns
+        )
+    }
+
+    private func computeQuotaEstimate(codexFiles: [ParsedSessionFile], latestRL: RateLimitSnapshot?) -> QuotaTokenEstimate? {
+        guard let rl = latestRL, let pw = rl.primary else { return nil }
+        let now = Date()
+        let totalPct = pw.effectiveUsedPercent(now: now)
+        guard let activeReset = pw.resetsAt, activeReset > now else {
+            return QuotaTokenEstimate(
+                totalUsedPercent: 0, localUsedPercent: 0, syncedPeersUsedPercent: 0, otherUsedPercent: 0,
+                localExactTokens: 0, localExactCostUSD: 0, syncedPeersExactTokens: 0,
+                otherEstimatedTokens: 0, otherEstimatedCostUSD: 0,
+                remainingEstimatedTokens: nil, tokensPerPercent: nil, costPerPercentUSD: nil,
+                isSameCycleCalibrated: true
+            )
+        }
+
+        let allSamples = codexFiles.flatMap(\.quotaSamples).sorted { $0.timestamp < $1.timestamp }
+        if allSamples.isEmpty { return nil }
+
+        func sampleCost(_ s: QuotaSamplePoint) -> Double {
+            guard s.deltaCostFactors.count == 4 else { return 0 }
+            return pricing.estimate(
+                model: s.model,
+                uncachedIn: Int64(s.deltaCostFactors[0]),
+                cacheRead: Int64(s.deltaCostFactors[1]),
+                cacheWrite: Int64(s.deltaCostFactors[2]),
+                output: Int64(s.deltaCostFactors[3])
+            ).cost
+        }
+
+        // Group samples into reset cycles (bucketed within 10-minute tolerance)
+        var byCycle: [Int: [QuotaSamplePoint]] = [:]
+        for s in allSamples {
+            let bucket = Int((s.resetsAt.timeIntervalSince1970 / 600.0).rounded())
+            byCycle[bucket, default: []].append(s)
+        }
+
+        let activeBucket = Int((activeReset.timeIntervalSince1970 / 600.0).rounded())
+        let activeSamples = allSamples.filter { abs($0.resetsAt.timeIntervalSince(activeReset)) <= 900 }
+        let localTok = activeSamples.reduce(Int64(0)) { $0 + $1.deltaTokens }
+        let localCost = activeSamples.reduce(0.0) { $0 + sampleCost($1) }
+
+        func calibrate(_ samples: [QuotaSamplePoint]) -> (tokPerPct: Double, costPerPct: Double, span: Double)? {
+            struct Burst { var startPct: Double; var endPct: Double; var tok: Int64; var cost: Double }
+            var bursts: [Burst] = []
+            var cur: Burst?
+            var prevTs: Date?
+            for s in samples {
+                let c = sampleCost(s)
+                if let p = prevTs, s.timestamp.timeIntervalSince(p) > 1200 {
+                    if let b = cur { bursts.append(b) }
+                    cur = Burst(startPct: s.usedPercent, endPct: s.usedPercent, tok: s.deltaTokens, cost: c)
+                } else {
+                    if cur == nil {
+                        cur = Burst(startPct: s.usedPercent, endPct: s.usedPercent, tok: s.deltaTokens, cost: c)
+                    } else {
+                        cur!.endPct = s.usedPercent
+                        cur!.tok += s.deltaTokens
+                        cur!.cost += c
+                    }
+                }
+                prevTs = s.timestamp
+            }
+            if let b = cur { bursts.append(b) }
+
+            var good = bursts.filter { ($0.endPct - $0.startPct) >= 2.0 }
+            let span2 = good.reduce(0.0) { $0 + ($1.endPct - $1.startPct) }
+            if span2 < 3.0 {
+                good = bursts.filter { ($0.endPct - $0.startPct) >= 1.0 }
+            }
+            let dp = good.reduce(0.0) { $0 + ($1.endPct - $1.startPct) }
+            let tc = good.reduce(Int64(0)) { $0 + $1.tok }
+            let cc = good.reduce(0.0) { $0 + $1.cost }
+            guard dp >= 1.0, cc > 0, tc > 0 else { return nil }
+            return (Double(tc) / dp, cc / dp, dp)
+        }
+
+        var chosen = calibrate(activeSamples)
+        var sameCycle = true
+        if chosen == nil || chosen!.span < 2.0 {
+            // Fallback to most recent historical cycle with the same plan_type
+            for key in byCycle.keys.sorted(by: >) where key != activeBucket {
+                guard let hist = byCycle[key], hist.last?.planType == rl.planType else { continue }
+                if let c = calibrate(hist), c.span >= 3.0 {
+                    if chosen == nil {
+                        chosen = c
+                        sameCycle = false
+                    }
+                    break
+                }
+            }
+        }
+
+        guard let slope = chosen else {
+            return QuotaTokenEstimate(
+                totalUsedPercent: totalPct,
+                localUsedPercent: totalPct,
+                syncedPeersUsedPercent: 0,
+                otherUsedPercent: 0,
+                localExactTokens: localTok,
+                localExactCostUSD: localCost,
+                syncedPeersExactTokens: 0,
+                otherEstimatedTokens: nil,
+                otherEstimatedCostUSD: nil,
+                remainingEstimatedTokens: nil,
+                tokensPerPercent: nil,
+                costPerPercentUSD: nil,
+                isSameCycleCalibrated: false
+            )
+        }
+
+        let estLocalPct = min(totalPct, max(0, localCost / slope.costPerPct))
+        let estOtherPct = max(0, totalPct - estLocalPct)
+        let otherTok = Int64((estOtherPct * slope.tokPerPct).rounded())
+        let otherCost = estOtherPct * slope.costPerPct
+        let remTok = Int64((max(0, 100.0 - totalPct) * slope.tokPerPct).rounded())
+        let recentCodexEvents = codexFiles.flatMap(\.events).sorted { $0.timestamp < $1.timestamp }.suffix(80)
+        let rcTok = recentCodexEvents.reduce(Int64(0)) { $0 + $1.totalTokens }
+        let rcCalls = recentCodexEvents.reduce(0) { $0 + max(1, $1.callCount) }
+        let avgCodexTok = rcCalls >= 5
+            ? min(1_500_000.0, max(30_000.0, Double(rcTok) / Double(rcCalls)))
+            : 145_000.0
+        let estTurns = remTok > 0 ? max(1, Int((Double(remTok) / avgCodexTok).rounded())) : 0
+
+        return QuotaTokenEstimate(
+            totalUsedPercent: totalPct,
+            localUsedPercent: estLocalPct,
+            syncedPeersUsedPercent: 0,
+            otherUsedPercent: estOtherPct,
+            localExactTokens: localTok,
+            localExactCostUSD: localCost,
+            syncedPeersExactTokens: 0,
+            otherEstimatedTokens: otherTok,
+            otherEstimatedCostUSD: otherCost,
+            remainingEstimatedTokens: remTok,
+            tokensPerPercent: Int64(slope.tokPerPct.rounded()),
+            costPerPercentUSD: slope.costPerPct,
+            isSameCycleCalibrated: sameCycle,
+            estimatedRemainingTurns: estTurns
+        )
+    }
+
+    private static let titleSecretRegex = try? NSRegularExpression(
+        pattern: #"(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*|(?:token|secret|password|apikey|api_key)\s*[:=]\s*[A-Za-z0-9._-]{12,})"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Decode percent-encoded titles, strip markdown escapes, redact credential substrings, and collapse whitespace.
+    static func cleanTitle(_ raw: String) -> String {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.contains("%"), let decoded = t.removingPercentEncoding { t = decoded }
+        if t.hasPrefix("file://") { t = String(t.dropFirst(7)) }
+        let home = NSHomeDirectory()
+        if t.hasPrefix(home) { t = "~" + t.dropFirst(home.count) }
+        t = t.replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\\#", with: "#")
+            .replacingOccurrences(of: "\\*", with: "*")
+            .replacingOccurrences(of: "\\[", with: "[")
+            .replacingOccurrences(of: "\\_", with: "_")
+        while t.hasPrefix("#") || t.hasPrefix(" ") {
+            t.removeFirst()
+        }
+        if let rx = titleSecretRegex {
+            let range = NSRange(location: 0, length: (t as NSString).length)
+            t = rx.stringByReplacingMatches(in: t, range: range, withTemplate: "[已脱敏凭证]")
+        }
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: Merge Local Scan + Synced Peer Devices (Deduplicated by provider:sessionId)
+
+    func mergeWithPeers(
+        localScan: ScanResult,
+        localDeviceId: String,
+        localDeviceName: String,
+        peers: [DeviceSyncSnapshot],
+        deviceAliases: [String: String] = [:]
+    ) -> ScanResult {
+        var byKey: [String: EnrichedSession] = [:]
+        byKey.reserveCapacity(localScan.sessions.count + peers.reduce(0) { $0 + $1.sessions.count })
+
+        let nowSync = Date()
+        for var s in localScan.sessions {
+            s.deviceId = localDeviceId
+            s.deviceName = localDeviceName
+            s.devicePlatform = "macOS"
+            s.deviceSyncedAt = nowSync
+            s.isLocalDevice = true
+            byKey["\(s.parsed.provider):\(s.parsed.sessionId)"] = s
+        }
+
+        var peerMetas: [PeerDeviceMeta] = []
+        var mergedRL = localScan.rateLimit
+        var mergedAgyRL = localScan.agyRateLimit
+        var mergedPartnerRL = localScan.agyPartnerRateLimit
+
+        func decodeSyncedRL(_ srl: SyncedRateLimit, limitName: String) -> RateLimitSnapshot {
+            let pWin = RateLimitWindowInfo(
+                usedPercent: srl.usedPercent,
+                windowMinutes: srl.windowMinutes,
+                resetsAt: srl.resetsAtEpoch.map { Date(timeIntervalSince1970: $0) }
+            )
+            var sWin: RateLimitWindowInfo?
+            if let sPct = srl.secondaryUsedPercent, let sMin = srl.secondaryWindowMinutes, sMin > 0 {
+                sWin = RateLimitWindowInfo(
+                    usedPercent: sPct,
+                    windowMinutes: sMin,
+                    resetsAt: srl.secondaryResetsAtEpoch.map { Date(timeIntervalSince1970: $0) }
+                )
+            }
+            return RateLimitSnapshot(
+                observedAt: Date(timeIntervalSince1970: srl.observedAtEpoch),
+                planType: srl.planType,
+                limitName: limitName,
+                primary: pWin,
+                secondary: sWin
+            )
+        }
+
+        for peer in peers where peer.deviceId != localDeviceId {
+            let customAlias = deviceAliases[peer.deviceId]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let effectivePeerName = customAlias.isEmpty ? peer.deviceName : customAlias
+            peerMetas.append(PeerDeviceMeta(
+                deviceId: peer.deviceId,
+                deviceName: effectivePeerName,
+                rawDeviceName: peer.deviceName,
+                platform: peer.platform,
+                exportedAt: Date(timeIntervalSince1970: peer.exportedAtEpoch)
+            ))
+            // Adopt fresher global Codex rate limit if peer used Codex more recently
+            if let prl = peer.rateLimit {
+                let peerObs = Date(timeIntervalSince1970: prl.observedAtEpoch)
+                if mergedRL == nil || peerObs > mergedRL!.observedAt {
+                    mergedRL = decodeSyncedRL(prl, limitName: "")
+                }
+            }
+            // Adopt fresher global Gemini native rate limit from peer if newer
+            if let parl = peer.agyRateLimit {
+                let peerObs = Date(timeIntervalSince1970: parl.observedAtEpoch)
+                if mergedAgyRL == nil || peerObs > mergedAgyRL!.observedAt {
+                    mergedAgyRL = decodeSyncedRL(parl, limitName: "Gemini Models")
+                }
+            }
+            // Adopt fresher global Claude & GPT rate limit from peer if newer
+            if let p3rl = peer.agyPartnerRateLimit {
+                let peerObs = Date(timeIntervalSince1970: p3rl.observedAtEpoch)
+                if mergedPartnerRL == nil || peerObs > mergedPartnerRL!.observedAt {
+                    mergedPartnerRL = decodeSyncedRL(p3rl, limitName: "Claude and GPT models")
+                }
+            }
+
+            for var ps in GistSyncService.toEnrichedSessions(peer: peer) {
+                ps.deviceName = effectivePeerName
+                let key = "\(ps.parsed.provider):\(ps.parsed.sessionId)"
+                if let existing = byKey[key] {
+                    let existingCalls = existing.parsed.events.reduce(0) { $0 + max(1, $1.callCount) }
+                    let peerCalls = ps.parsed.events.reduce(0) { $0 + max(1, $1.callCount) }
+                    if peerCalls > existingCalls {
+                        byKey[key] = ps
+                    }
+                } else {
+                    byKey[key] = ps
+                }
+            }
+        }
+
+        let mergedSessions = Array(byKey.values)
+
+        enum PoolFilter { case codexAll, agyGemini, agyPartner }
+
+        func reconcileWithPeers(
+            baseQE: QuotaTokenEstimate?,
+            window pw: RateLimitWindowInfo?,
+            pool: PoolFilter
+        ) -> QuotaTokenEstimate? {
+            guard let baseQE, let pw,
+                  let activeReset = pw.resetsAt, activeReset > Date() else {
+                return baseQE
+            }
+            let totalPct = pw.effectiveUsedPercent()
+            let winSec = TimeInterval(max(60, pw.windowMinutes) * 60)
+            let cycleStart = activeReset.addingTimeInterval(-winSec)
+            let targetProvider = pool == .codexAll ? "codex" : "antigravity"
+
+            var peerCycleTok: Int64 = 0
+            var peerCycleCost = 0.0
+            for s in mergedSessions where !s.isLocalDevice && s.parsed.provider == targetProvider {
+                for ev in s.parsed.events where ev.timestamp >= cycleStart && ev.timestamp <= activeReset {
+                    switch pool {
+                    case .codexAll: break
+                    case .agyGemini: if Self.isAgyPartnerModel(ev.model) { continue }
+                    case .agyPartner: if !Self.isAgyPartnerModel(ev.model) { continue }
+                    }
+                    peerCycleTok += ev.totalTokens
+                    peerCycleCost += pricing.estimate(
+                        model: ev.model,
+                        uncachedIn: ev.uncachedInput,
+                        cacheRead: ev.cacheRead,
+                        cacheWrite: ev.cacheWrite,
+                        output: ev.output
+                    ).cost
+                }
+            }
+
+            guard let cpp = baseQE.costPerPercentUSD, let tpp = baseQE.tokensPerPercent, cpp > 0, tpp > 0 else {
+                return baseQE
+            }
+            let locPct = min(totalPct, baseQE.localUsedPercent)
+            let peerPct = min(max(0, totalPct - locPct), peerCycleCost / cpp)
+            let remOtherPct = max(0, totalPct - locPct - peerPct)
+            let remOtherTok = Int64((remOtherPct * Double(tpp)).rounded())
+            let remAvailTok = Int64((max(0, 100.0 - totalPct) * Double(tpp)).rounded())
+            var scaledTurns = baseQE.estimatedRemainingTurns
+            if let prevRem = baseQE.remainingEstimatedTokens, prevRem > 0, let prevTurns = baseQE.estimatedRemainingTurns {
+                scaledTurns = remAvailTok > 0 ? max(1, Int((Double(prevTurns) * Double(remAvailTok) / Double(prevRem)).rounded())) : 0
+            }
+            return QuotaTokenEstimate(
+                totalUsedPercent: totalPct,
+                localUsedPercent: locPct,
+                syncedPeersUsedPercent: peerPct,
+                otherUsedPercent: remOtherPct,
+                localExactTokens: baseQE.localExactTokens,
+                localExactCostUSD: baseQE.localExactCostUSD,
+                syncedPeersExactTokens: peerCycleTok,
+                otherEstimatedTokens: remOtherTok,
+                otherEstimatedCostUSD: remOtherPct * cpp,
+                remainingEstimatedTokens: remAvailTok,
+                tokensPerPercent: tpp,
+                costPerPercentUSD: cpp,
+                isSameCycleCalibrated: baseQE.isSameCycleCalibrated,
+                estimatedRemainingTurns: scaledTurns
+            )
+        }
+
+        let updatedQE = reconcileWithPeers(baseQE: localScan.quotaEstimate, window: mergedRL?.primary, pool: .codexAll)
+        let updatedAgyQE = reconcileWithPeers(baseQE: localScan.agyQuotaEstimate, window: mergedAgyRL?.primary, pool: .agyGemini)
+        let updatedAgyWeeklyQE = reconcileWithPeers(baseQE: localScan.agyWeeklyQuotaEstimate, window: mergedAgyRL?.secondary, pool: .agyGemini)
+        let updatedPartnerQE = reconcileWithPeers(baseQE: localScan.agyPartnerQuotaEstimate, window: mergedPartnerRL?.primary, pool: .agyPartner)
+        let updatedPartnerWeeklyQE = reconcileWithPeers(baseQE: localScan.agyPartnerWeeklyEstimate, window: mergedPartnerRL?.secondary, pool: .agyPartner)
+
+        return ScanResult(
+            sessions: mergedSessions,
+            peerMetas: peerMetas,
+            rateLimit: mergedRL,
+            quotaEstimate: updatedQE,
+            agyRateLimit: mergedAgyRL,
+            agyQuotaEstimate: updatedAgyQE,
+            agyWeeklyQuotaEstimate: updatedAgyWeeklyQE,
+            agyPartnerRateLimit: mergedPartnerRL,
+            agyPartnerQuotaEstimate: updatedPartnerQE,
+            agyPartnerWeeklyEstimate: updatedPartnerWeeklyQE,
+            elapsedMs: localScan.elapsedMs
+        )
+    }
+
+    // MARK: Aggregate (pure, cheap)
+
+    func stepSeries(for sessionId: String, provider: String, in scanResult: ScanResult) -> [SessionStepPoint] {
+        guard let item = scanResult.sessions.first(where: {
+            $0.parsed.provider == provider && $0.parsed.sessionId == sessionId
+        }) else {
+            return []
+        }
+        return item.parsed.events.enumerated().map { idx, ev in
+            let c = pricing.estimate(
+                model: ev.model,
+                uncachedIn: ev.uncachedInput,
+                cacheRead: ev.cacheRead,
+                cacheWrite: ev.cacheWrite,
+                output: ev.output
+            ).cost
+            return SessionStepPoint(
+                step: idx + 1,
+                timestamp: ev.timestamp,
+                model: ev.model,
+                contextTokens: ev.contextSize,
+                uncachedInput: ev.uncachedInput,
+                cacheRead: ev.cacheRead,
+                output: ev.output,
+                costUSD: c
+            )
+        }
+    }
+
+    func aggregate(
+        _ scanResult: ScanResult,
+        daysWindow: DaysWindow,
+        providerFilter: ProviderFilter,
+        deviceFilter: String = "all",
+        projectFilter: String? = nil,
+        dayFilter: Date? = nil,
+        hourFilter: Int? = nil,
+        modelFilter: String? = nil,
+        hideAutomatedSessions: Bool = false,
+        search: String
+    ) -> DashboardSnapshot {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let now = Date()
+        let cal = Formatters.calendarUTC8
+        let todayStart = cal.startOfDay(for: now)
+        let d7Cutoff = cal.date(byAdding: .day, value: -6, to: todayStart)!
+        let d30Cutoff = cal.date(byAdding: .day, value: -29, to: todayStart)!
+        let windowCutoff: Date? = daysWindow.rawValue > 0
+            ? cal.date(byAdding: .day, value: -(daysWindow.rawValue - 1), to: todayStart)
+            : nil
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var summary = UsageBucket(), todayB = UsageBucket(), d7 = UsageBucket(), d30 = UsageBucket()
+        var codexB = UsageBucket(), agyB = UsageBucket()
+        var codexSessions = 0, agySessions = 0
+        var byDay: [Date: DailyPoint] = [:]
+        var hourly = (0..<24).map { HourBin(hour: $0) }
+        var todayHourly = (0..<24).map { HourBin(hour: $0) }
+        var byModel: [String: (prov: String, model: String, bucket: UsageBucket)] = [:]
+        var byTodayModel: [String: (prov: String, model: String, bucket: UsageBucket)] = [:]
+        var byProject: [String: (path: String, provs: Set<String>, sessions: Int, codex: Int64, bucket: UsageBucket)] = [:]
+        var byTodayProject: [String: (path: String, provs: Set<String>, sessions: Set<String>, codex: Int64, bucket: UsageBucket)] = [:]
+        var byDevice: [String: (name: String, rawName: String, platform: String, isLocal: Bool, sessions: Int, tokens: Int64, lastUpd: Date, syncedAt: Date)] = [:]
+        for pm in scanResult.peerMetas {
+            byDevice[pm.deviceId] = (pm.deviceName, pm.rawDeviceName, pm.platform, false, 0, 0, pm.exportedAt, pm.exportedAt)
+        }
+        let targetDay: Date? = dayFilter.map { cal.startOfDay(for: $0) }
+        var sessionRows: [SessionRow] = []
+        var automatedCount = 0
+        var firstDataDay: Date?
+
+        for item in scanResult.sessions {
+            let prov = item.parsed.provider
+            if !q.isEmpty {
+                let hit = item.project.lowercased().contains(q)
+                    || item.projectPath.lowercased().contains(q)
+                    || item.title.lowercased().contains(q)
+                    || item.deviceName.lowercased().contains(q)
+                if !hit { continue }
+            }
+            if item.parsed.events.isEmpty { continue }
+
+            var windowTokensForDevice: Int64 = 0
+            var latestInWindow: Date?
+            for ev in item.parsed.events {
+                if let c = windowCutoff, cal.startOfDay(for: ev.timestamp) < c { continue }
+                windowTokensForDevice += ev.totalTokens
+                if latestInWindow == nil || ev.timestamp > latestInWindow! { latestInWindow = ev.timestamp }
+            }
+            let hasEventInWindow = windowTokensForDevice > 0
+
+            // Track device counts under active time window & providerFilter (ignoring deviceFilter so sidebar device rows stay stable)
+            if hasEventInWindow && (providerFilter == .all || prov == providerFilter.rawValue) {
+                var de = byDevice[item.deviceId] ?? (item.deviceName, item.deviceName, item.devicePlatform, item.isLocalDevice, 0, 0, latestInWindow ?? item.parsed.fileMtime, item.deviceSyncedAt)
+                de.sessions += 1
+                de.tokens += windowTokensForDevice
+                if let lw = latestInWindow, lw > de.lastUpd { de.lastUpd = lw }
+                if item.deviceSyncedAt > de.syncedAt { de.syncedAt = item.deviceSyncedAt }
+                byDevice[item.deviceId] = de
+            }
+
+            if deviceFilter != "all" && item.deviceId != deviceFilter { continue }
+
+            // Count sessions per provider within the active time window, search & deviceFilter (ignoring providerFilter so sidebar source counts stay stable)
+            if hasEventInWindow {
+                if prov == "codex" { codexSessions += 1 } else { agySessions += 1 }
+            }
+
+            if providerFilter != .all && prov != providerFilter.rawValue { continue }
+
+            var sb = UsageBucket()
+            var drillFilteredSB = UsageBucket()
+            var modelTok: [String: Int64] = [:]
+            var peak: Int64 = 0
+            var last: Date?
+            let hasSubDrill = (targetDay != nil || hourFilter != nil || (modelFilter != nil && !modelFilter!.isEmpty))
+
+            for ev in item.parsed.events {
+                let day = cal.startOfDay(for: ev.timestamp)
+                let hr = cal.component(.hour, from: ev.timestamp)
+                let (cost, savings) = pricing.estimate(model: ev.model, uncachedIn: ev.uncachedInput, cacheRead: ev.cacheRead, cacheWrite: ev.cacheWrite, output: ev.output)
+                if day == todayStart {
+                    todayB.add(ev, cost: cost, savings: savings)
+                    todayHourly[hr].bucket.add(ev, cost: cost, savings: savings)
+                    if prov == "codex" { todayHourly[hr].codexTokens += ev.totalTokens } else { todayHourly[hr].agyTokens += ev.totalTokens }
+
+                    let tmk = "\(prov)|\(ev.model)"
+                    var tme = byTodayModel[tmk] ?? (prov, ev.model, UsageBucket())
+                    tme.bucket.add(ev, cost: cost, savings: savings)
+                    byTodayModel[tmk] = tme
+
+                    var tpe = byTodayProject[item.project] ?? (item.projectPath, [], [], 0, UsageBucket())
+                    if tpe.path.isEmpty { tpe.path = item.projectPath }
+                    tpe.provs.insert(prov)
+                    tpe.sessions.insert("\(prov):\(item.parsed.sessionId)")
+                    if prov == "codex" { tpe.codex += ev.totalTokens }
+                    tpe.bucket.add(ev, cost: cost, savings: savings)
+                    byTodayProject[item.project] = tpe
+                }
+                if day >= d7Cutoff { d7.add(ev, cost: cost, savings: savings) }
+                if day >= d30Cutoff { d30.add(ev, cost: cost, savings: savings) }
+                if let c = windowCutoff, day < c { continue }
+
+                if firstDataDay == nil || day < firstDataDay! { firstDataDay = day }
+                summary.add(ev, cost: cost, savings: savings)
+                if prov == "codex" { codexB.add(ev, cost: cost, savings: savings) } else { agyB.add(ev, cost: cost, savings: savings) }
+
+                var dp = byDay[day] ?? DailyPoint(date: day, dateString: Formatters.dayFormatter.string(from: day))
+                dp.bucket.add(ev, cost: cost, savings: savings)
+                if prov == "codex" { dp.codexTokens += ev.totalTokens } else { dp.agyTokens += ev.totalTokens }
+                byDay[day] = dp
+
+                hourly[hr].bucket.add(ev, cost: cost, savings: savings)
+                if prov == "codex" { hourly[hr].codexTokens += ev.totalTokens } else { hourly[hr].agyTokens += ev.totalTokens }
+
+                let mk = "\(prov)|\(ev.model)"
+                var me = byModel[mk] ?? (prov, ev.model, UsageBucket())
+                me.bucket.add(ev, cost: cost, savings: savings)
+                byModel[mk] = me
+
+                var pe = byProject[item.project] ?? (item.projectPath, [], 0, 0, UsageBucket())
+                if pe.path.isEmpty { pe.path = item.projectPath }
+                pe.provs.insert(prov)
+                if prov == "codex" { pe.codex += ev.totalTokens }
+                pe.bucket.add(ev, cost: cost, savings: savings)
+                byProject[item.project] = pe
+
+                sb.add(ev, cost: cost, savings: savings)
+                if hasSubDrill {
+                    let okDay = (targetDay == nil || day == targetDay!)
+                    let okHour = (hourFilter == nil || hr == hourFilter!)
+                    let okMod = (modelFilter == nil || modelFilter!.isEmpty || ev.model == modelFilter!)
+                    if okDay && okHour && okMod {
+                        drillFilteredSB.add(ev, cost: cost, savings: savings)
+                    }
+                }
+                modelTok[ev.model, default: 0] += ev.totalTokens
+                peak = max(peak, ev.contextSize)
+                if last == nil || ev.timestamp > last! { last = ev.timestamp }
+            }
+
+            if sb.calls > 0 {
+                byProject[item.project]?.sessions += 1
+                let matchesProject = (projectFilter == nil || projectFilter!.isEmpty || item.project == projectFilter!)
+                let matchesSubDrill = (!hasSubDrill || drillFilteredSB.calls > 0)
+                if matchesProject && matchesSubDrill {
+                    let rowBucket = hasSubDrill ? drillFilteredSB : sb
+                    let mainModel = modelTok.max(by: { $0.value < $1.value })?.key ?? item.parsed.defaultModel
+                    let isAuto = Self.isAutomatedSession(isSubagent: item.isSubagent, project: item.project, title: item.title, model: mainModel)
+                    if isAuto { automatedCount += 1 }
+                    if !hideAutomatedSessions || !isAuto {
+                        sessionRows.append(SessionRow(
+                            sessionId: item.parsed.sessionId, provider: prov, sourceTag: item.effectiveTag,
+                            title: item.title, project: item.project, projectPath: item.projectPath,
+                            gitBranch: item.gitBranch, primaryModel: mainModel, isSubagent: item.isSubagent,
+                            isAutomated: isAuto,
+                            peakContextTokens: peak, contextWindow: item.parsed.contextWindow,
+                            updatedAt: last ?? item.parsed.fileMtime,
+                            deviceId: item.deviceId, deviceName: item.deviceName, isLocalDevice: item.isLocalDevice,
+                            bucket: rowBucket
+                        ))
+                    }
+                }
+            }
+        }
+
+        // Daily series: always guarantee at least 7 days span on multi-day windows so 1-2 active days never stretch into a giant wide block
+        var daily: [DailyPoint] = []
+        if let first = firstDataDay {
+            var start = first
+            if let c = windowCutoff, daysWindow.rawValue <= 7 {
+                start = c
+            } else if daysWindow != .d1 {
+                let minSpanStart = cal.date(byAdding: .day, value: -6, to: todayStart)!
+                if start > minSpanStart { start = minSpanStart }
+            }
+            var cur = start
+            while cur <= todayStart {
+                daily.append(byDay[cur] ?? DailyPoint(date: cur, dateString: Formatters.dayFormatter.string(from: cur)))
+                cur = cal.date(byAdding: .day, value: 1, to: cur)!
+            }
+        }
+
+        let projects = byProject.map { ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >), sessionCount: $0.value.sessions, codexTokens: $0.value.codex, bucket: $0.value.bucket) }
+            .sorted { $0.totalTokens > $1.totalTokens }
+        let todayProjects = byTodayProject.map { ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >), sessionCount: $0.value.sessions.count, codexTokens: $0.value.codex, bucket: $0.value.bucket) }
+            .sorted { $0.totalTokens > $1.totalTokens }
+        let models = byModel.values.map { ModelRow(provider: $0.prov, model: $0.model, bucket: $0.bucket) }
+            .sorted { $0.totalTokens > $1.totalTokens }
+        let todayModels = byTodayModel.values.map { ModelRow(provider: $0.prov, model: $0.model, bucket: $0.bucket) }
+            .sorted { $0.totalTokens > $1.totalTokens }
+        sessionRows.sort { $0.updatedAt > $1.updatedAt }
+
+        let devices = byDevice.map { (did, v) in
+            DeviceSummaryItem(
+                deviceId: did,
+                deviceName: v.name,
+                rawDeviceName: v.rawName,
+                platform: v.platform,
+                isLocal: v.isLocal,
+                sessionCount: v.sessions,
+                totalTokens: v.tokens,
+                lastUpdated: v.lastUpd,
+                lastSyncedAt: v.syncedAt
+            )
+        }.sorted {
+            if $0.isLocal != $1.isLocal { return $0.isLocal }
+            return $0.totalTokens > $1.totalTokens
+        }
+
+        return DashboardSnapshot(
+            generatedAt: now,
+            elapsedMs: scanResult.elapsedMs + (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+            matchedSessions: sessionRows.count,
+            summary: summary, today: todayB, last7Days: d7, last30Days: d30,
+            codexBucket: codexB, agyBucket: agyB,
+            codexSessionCount: codexSessions, agySessionCount: agySessions,
+            devices: devices,
+            rateLimit: scanResult.rateLimit,
+            quotaEstimate: scanResult.quotaEstimate,
+            agyRateLimit: scanResult.agyRateLimit,
+            agyQuotaEstimate: scanResult.agyQuotaEstimate,
+            agyWeeklyQuotaEstimate: scanResult.agyWeeklyQuotaEstimate,
+            agyPartnerRateLimit: scanResult.agyPartnerRateLimit,
+            agyPartnerQuotaEstimate: scanResult.agyPartnerQuotaEstimate,
+            agyPartnerWeeklyEstimate: scanResult.agyPartnerWeeklyEstimate,
+            dailySeries: daily, hourly: hourly, todayHourly: todayHourly,
+            projects: projects, todayProjects: todayProjects,
+            models: models, todayModels: todayModels, sessions: sessionRows,
+            automatedSessionCount: automatedCount
+        )
+    }
+}

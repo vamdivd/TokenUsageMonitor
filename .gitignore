@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Build & Release Artifacts
+build/
+dist/
+*.dmg
+*.app/
+*.zip
+
+# Local Runtime / Credentials (safety guard)
+.gist-credentials.json
+credentials.json
+*.log

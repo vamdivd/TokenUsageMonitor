@@ -1,0 +1,150 @@
+import SwiftUI
+import AppKit
+import UserNotifications
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let d = UserDefaults.standard
+        let isBackground = CommandLine.arguments.contains("--background")
+        let mode = DockVisibilityMode(rawValue: d.string(forKey: "dockVisibilityMode") ?? "") ?? .smart
+        switch mode {
+        case .always:
+            NSApp.setActivationPolicy(.regular)
+        case .menuBarOnly:
+            NSApp.setActivationPolicy(.accessory)
+        case .smart:
+            NSApp.setActivationPolicy(isBackground ? .accessory : .regular)
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().delegate = self
+        }
+        if CommandLine.arguments.contains("--background") {
+            DispatchQueue.main.async {
+                for w in NSApp.windows where w.identifier?.rawValue.hasPrefix("dashboard") == true {
+                    w.close()
+                }
+                UsageStore.shared.applyActivationPolicy()
+            }
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            UsageStore.shared.openDashboard()
+        }
+        completionHandler()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { UsageStore.shared.openDashboard() }
+        return true
+    }
+}
+
+struct TokenUsageApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var store = UsageStore.shared
+
+    var body: some Scene {
+        Window("Token 用量", id: "dashboard") {
+            DashboardView(store: store)
+                .frame(minWidth: 1000, minHeight: 660)
+        }
+        .defaultSize(width: 1220, height: 820)
+        .windowToolbarStyle(.unified(showsTitle: true))
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .toolbar) {
+                Button("刷新数据") { store.refresh(force: false) }
+                    .keyboardShortcut("r")
+            }
+        }
+
+        Window("设置", id: "settings-window") {
+            SettingsView(store: store)
+        }
+        .windowResizability(.contentSize)
+
+        MenuBarExtra {
+            PopoverView(store: store)
+        } label: {
+            MenuBarLabel(store: store)
+        }
+        .menuBarExtraStyle(.window)
+
+        Settings {
+            SettingsView(store: store)
+        }
+    }
+}
+
+@main
+enum Entry {
+    static func main() {
+        let args = CommandLine.arguments
+
+        if args.contains("--verify-cli") {
+            let engine = UsageCollectorEngine()
+            let scan1 = engine.scan()
+            let s = engine.aggregate(scan1, daysWindow: .d30, providerFilter: .all, search: "")
+            let scan2 = engine.scan()
+            let out: [String: Any] = [
+                "matched_sessions": s.matchedSessions,
+                "scan_ms": (scan1.elapsedMs * 10).rounded() / 10,
+                "rescan_ms": (scan2.elapsedMs * 10).rounded() / 10,
+                "total_tokens_30d": s.summary.totalTokens,
+                "calls_30d": s.summary.calls,
+                "codex_tokens_30d": s.codexBucket.totalTokens,
+                "agy_tokens_30d": s.agyBucket.totalTokens,
+                "cache_hit_rate": (s.summary.cacheHitRate * 100).rounded() / 100,
+                "today_tokens": s.today.totalTokens,
+                "quota_pct": s.rateLimit?.primary?.effectiveUsedPercent() ?? -1,
+                "quota_local_pct": ((s.quotaEstimate?.localUsedPercent ?? -1) * 10).rounded() / 10,
+                "quota_other_pct": ((s.quotaEstimate?.otherUsedPercent ?? -1) * 10).rounded() / 10,
+                "quota_local_tokens": s.quotaEstimate?.localExactTokens ?? -1,
+                "quota_other_est_tokens": s.quotaEstimate?.otherEstimatedTokens ?? -1,
+                "quota_rem_est_tokens": s.quotaEstimate?.remainingEstimatedTokens ?? -1,
+                "quota_tok_per_pct": s.quotaEstimate?.tokensPerPercent ?? -1,
+                "agy_gemini_5h_pct": ((s.agyRateLimit?.primary?.effectiveUsedPercent() ?? -1) * 10).rounded() / 10,
+                "agy_gemini_5h_local_tokens": s.agyQuotaEstimate?.localExactTokens ?? -1,
+                "agy_gemini_week_pct": ((s.agyRateLimit?.secondary?.effectiveUsedPercent() ?? -1) * 10).rounded() / 10,
+                "agy_gemini_week_local_tokens": s.agyWeeklyQuotaEstimate?.localExactTokens ?? -1,
+                "agy_partner_5h_pct": ((s.agyPartnerRateLimit?.primary?.effectiveUsedPercent() ?? -1) * 10).rounded() / 10,
+                "agy_partner_5h_local_tokens": s.agyPartnerQuotaEstimate?.localExactTokens ?? -1,
+                "agy_partner_week_pct": ((s.agyPartnerRateLimit?.secondary?.effectiveUsedPercent() ?? -1) * 10).rounded() / 10,
+                "agy_partner_week_local_tokens": s.agyPartnerWeeklyEstimate?.localExactTokens ?? -1,
+                "agy_plan": s.agyRateLimit?.planType ?? "none"
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys]) {
+                print(String(data: data, encoding: .utf8) ?? "")
+            }
+            return
+        }
+
+        if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+            let dir = args[i + 1]
+            MainActor.assumeIsolated { SnapshotRenderer.run(outDir: dir) }
+            return
+        }
+
+        TokenUsageApp.main()
+    }
+}

@@ -1,0 +1,442 @@
+import AppKit
+import CryptoKit
+import Foundation
+
+enum AppUpdateError: LocalizedError {
+    case notRunningFromAppBundle
+    case parentDirectoryNotWritable(String)
+    case missingToken
+    case missingSyncGist
+    case httpError(Int, String)
+    case malformedReleaseGist
+    case checksumMismatch(expected: String, actual: String)
+    case unpackFailed
+    case signatureInvalid
+
+    var errorDescription: String? {
+        switch self {
+        case .notRunningFromAppBundle:
+            return "当前非 .app 应用包运行模式，无法执行原地替换"
+        case .parentDirectoryNotWritable(let dir):
+            return "无权写入安装目录（\(dir)），请将应用放在 /Applications 或 ~/Applications"
+        case .missingToken:
+            return "尚未绑定 GitHub 同步凭证，请先在设置中完成一键连接"
+        case .missingSyncGist:
+            return "尚未关联私密同步账本"
+        case .httpError(let code, let msg):
+            return "下载更新包失败 (\(code)): \(msg)"
+        case .malformedReleaseGist:
+            return "云端更新包分片不完整或格式异常"
+        case .checksumMismatch(let exp, let act):
+            return "安装包 SHA-256 校验不一致（期望 \(exp.prefix(8))…，实际 \(act.prefix(8))…），已安全中止"
+        case .unpackFailed:
+            return "解压更新包失败，未改动当前应用"
+        case .signatureInvalid:
+            return "更新包代码签名校验未通过，已安全中止"
+        }
+    }
+}
+
+enum AppUpdater {
+    static let manifestFilename = "01-release-manifest.json"
+    static let releaseGistMarker = "Token Usage Monitor · Private App Release Channel"
+    static let chunkPrefix = "release-part-"
+    static let chunkSizeChars = 850_000
+
+    static var currentVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+    }
+
+    static var currentBuild: Int {
+        Int((Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1") ?? 1
+    }
+
+    static func isRemoteNewer(_ manifest: ReleaseManifest) -> Bool {
+        let curParts = parseSemver(currentVersion)
+        let remParts = parseSemver(manifest.version)
+        for i in 0..<max(curParts.count, remParts.count) {
+            let c = i < curParts.count ? curParts[i] : 0
+            let r = i < remParts.count ? remParts[i] : 0
+            if r != c { return r > c }
+        }
+        return manifest.build > currentBuild
+    }
+
+    private static func parseSemver(_ s: String) -> [Int] {
+        s.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+            .split(separator: ".")
+            .map { Int($0) ?? 0 }
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func makeGitHubRequest(url: URL, method: String, token: String, body: Data? = nil) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+        req.httpMethod = method
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        req.setValue("TokenUsageMonitor-Updater/1.6", forHTTPHeaderField: "User-Agent")
+        if let body {
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+        return req
+    }
+
+    // MARK: Download, Verify SHA-256 + Codesign, Atomic Swap & Relaunch
+
+    static func downloadVerifyAndInstall(
+        manifest: ReleaseManifest,
+        token: String,
+        onStage: @Sendable @escaping (String) -> Void
+    ) async throws {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { throw AppUpdateError.missingToken }
+
+        let targetAppURL = Bundle.main.bundleURL
+        guard targetAppURL.pathExtension == "app" else {
+            throw AppUpdateError.notRunningFromAppBundle
+        }
+        let parentDir = targetAppURL.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: parentDir.path) else {
+            throw AppUpdateError.parentDirectoryNotWritable(parentDir.path)
+        }
+
+        onStage("正在从私密 Gist 下载 v\(manifest.version) 更新分片…")
+        let zipData = try await downloadAndAssembleZip(manifest: manifest, token: cleanToken)
+
+        onStage("正在校验 SHA-256 完整性摘要…")
+        let actualHash = sha256Hex(zipData).lowercased()
+        let expectedHash = manifest.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !expectedHash.isEmpty, actualHash == expectedHash else {
+            throw AppUpdateError.checksumMismatch(expected: expectedHash, actual: actualHash)
+        }
+
+        onStage("正在解压并验证应用包签名…")
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("TokenUsageMonitor-Update-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let zipURL = workDir.appendingPathComponent("update.zip")
+        let unpackDir = workDir.appendingPathComponent("unpacked", isDirectory: true)
+        try fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
+        try zipData.write(to: zipURL, options: .atomic)
+
+        guard runTool("/usr/bin/ditto", ["-x", "-k", zipURL.path, unpackDir.path]) == 0 else {
+            try? fm.removeItem(at: workDir)
+            throw AppUpdateError.unpackFailed
+        }
+
+        let stagedAppURL = unpackDir.appendingPathComponent("TokenUsageMonitor.app", isDirectory: true)
+        let stagedBin = stagedAppURL.appendingPathComponent("Contents/MacOS/TokenUsageMonitor")
+        guard fm.isExecutableFile(atPath: stagedBin.path) else {
+            try? fm.removeItem(at: workDir)
+            throw AppUpdateError.unpackFailed
+        }
+
+        _ = runTool("/usr/bin/xattr", ["-cr", stagedAppURL.path])
+        guard runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedAppURL.path]) == 0 else {
+            try? fm.removeItem(at: workDir)
+            throw AppUpdateError.signatureInvalid
+        }
+
+        onStage("校验通过，正在原子替换应用并自动重启…")
+        try launchDetachedSwapAndRestart(
+            currentPID: ProcessInfo.processInfo.processIdentifier,
+            targetAppPath: targetAppURL.path,
+            stagedAppPath: stagedAppURL.path,
+            workDirPath: workDir.path
+        )
+
+        await MainActor.run {
+            NSApp.terminate(nil)
+        }
+    }
+
+    static func downloadAndAssembleZip(manifest: ReleaseManifest, token: String) async throws -> Data {
+        let gistId = GistSyncService.normalizeGistId(manifest.releaseGistId)
+        guard !gistId.isEmpty else { throw AppUpdateError.malformedReleaseGist }
+
+        let url = URL(string: "https://api.github.com/gists/\(gistId)")!
+        let req = makeGitHubRequest(url: url, method: "GET", token: token)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            let msg = String(data: data.prefix(160), encoding: .utf8) ?? "HTTP \(code)"
+            throw AppUpdateError.httpError(code, msg)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let files = obj["files"] as? [String: [String: Any]] else {
+            throw AppUpdateError.malformedReleaseGist
+        }
+
+        let partKeys = files.keys
+            .filter { $0.hasPrefix(chunkPrefix) && $0.hasSuffix(".b64") }
+            .sorted()
+        guard !partKeys.isEmpty, partKeys.count == max(1, manifest.chunkCount) else {
+            throw AppUpdateError.malformedReleaseGist
+        }
+
+        var combinedB64 = ""
+        combinedB64.reserveCapacity(manifest.zipSizeBytes * 4 / 3 + 1024)
+
+        for key in partKeys {
+            guard let meta = files[key] else { throw AppUpdateError.malformedReleaseGist }
+            let truncated = (meta["truncated"] as? Bool) ?? false
+            let declaredSize = meta["size"] as? Int
+            var chunkText = meta["content"] as? String
+            let sizeMismatch = declaredSize.map { (chunkText?.utf8.count ?? 0) != $0 } ?? false
+
+            if (truncated || chunkText == nil || sizeMismatch),
+               let rawStr = meta["raw_url"] as? String,
+               let rawURL = URL(string: rawStr) {
+                // Note: Secret Gist raw_url embeds capability hash; do not attach api.github.com Bearer token to raw host
+                var rawReq = URLRequest(url: rawURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+                rawReq.setValue("TokenUsageMonitor-Updater/1.6", forHTTPHeaderField: "User-Agent")
+                let (rawData, rawResp) = try await URLSession.shared.data(for: rawReq)
+                guard ((rawResp as? HTTPURLResponse)?.statusCode ?? 0) == 200 else {
+                    throw AppUpdateError.malformedReleaseGist
+                }
+                chunkText = String(data: rawData, encoding: .utf8)
+            }
+
+            guard let text = chunkText, !text.isEmpty else {
+                throw AppUpdateError.malformedReleaseGist
+            }
+            combinedB64.append(text)
+        }
+
+        guard let zipData = Data(base64Encoded: combinedB64, options: [.ignoreUnknownCharacters]),
+              !zipData.isEmpty else {
+            throw AppUpdateError.malformedReleaseGist
+        }
+        return zipData
+    }
+
+    // MARK: Publish Current Local .app Bundle to Private Release Gist (One-Click Push from Dev Mac)
+
+    static func publishCurrentBundleToGistChannel(
+        token: String,
+        syncGistId: String,
+        existingReleaseGistId: String?,
+        deviceName: String,
+        notes: String,
+        onStage: @Sendable @escaping (String) -> Void
+    ) async throws -> ReleaseManifest {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSyncId = GistSyncService.normalizeGistId(syncGistId)
+        guard !cleanToken.isEmpty else { throw AppUpdateError.missingToken }
+        guard !cleanSyncId.isEmpty else { throw AppUpdateError.missingSyncGist }
+
+        let appURL = Bundle.main.bundleURL
+        guard appURL.pathExtension == "app" else {
+            throw AppUpdateError.notRunningFromAppBundle
+        }
+
+        onStage("正在打包当前通用版应用并计算 SHA-256…")
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("TokenUsageMonitor-Publish-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let zipURL = workDir.appendingPathComponent("TokenUsageMonitor.zip")
+        guard runTool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appURL.path, zipURL.path]) == 0,
+              let zipData = try? Data(contentsOf: zipURL), !zipData.isEmpty else {
+            throw AppUpdateError.unpackFailed
+        }
+
+        let digest = sha256Hex(zipData)
+        let b64 = zipData.base64EncodedString()
+        var chunks: [String] = []
+        var idx = b64.startIndex
+        while idx < b64.endIndex {
+            let end = b64.index(idx, offsetBy: chunkSizeChars, limitedBy: b64.endIndex) ?? b64.endIndex
+            chunks.append(String(b64[idx..<end]))
+            idx = end
+        }
+
+        onStage("正在上传 \(chunks.count) 个加密分片至私密更新 Gist…")
+        var releaseGistId = GistSyncService.normalizeGistId(existingReleaseGistId ?? "")
+        if releaseGistId.isEmpty {
+            releaseGistId = (try? await discoverExistingReleaseGist(token: cleanToken)) ?? ""
+        }
+
+        let finalReleaseId = try await upsertReleaseGist(
+            token: cleanToken,
+            existingGistId: releaseGistId,
+            version: currentVersion,
+            sha256: digest,
+            chunks: chunks
+        )
+
+        let manifest = ReleaseManifest(
+            schemaVersion: 1,
+            version: currentVersion,
+            build: currentBuild,
+            releaseGistId: finalReleaseId,
+            sha256: digest,
+            zipSizeBytes: zipData.count,
+            chunkCount: chunks.count,
+            publishedAtEpoch: Date().timeIntervalSince1970,
+            publishedBy: deviceName,
+            notes: notes
+        )
+
+        onStage("正在写入版本清单至同步账本…")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let manifestJSON = String(data: try encoder.encode(manifest), encoding: .utf8) ?? "{}"
+        let patchPayload: [String: Any] = [
+            "files": [
+                manifestFilename: ["content": manifestJSON]
+            ]
+        ]
+        let patchBody = try JSONSerialization.data(withJSONObject: patchPayload)
+        let syncURL = URL(string: "https://api.github.com/gists/\(cleanSyncId)")!
+        let req = makeGitHubRequest(url: syncURL, method: "PATCH", token: cleanToken, body: patchBody)
+        let (rData, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code) else {
+            let msg = String(data: rData.prefix(160), encoding: .utf8) ?? "HTTP \(code)"
+            throw AppUpdateError.httpError(code, msg)
+        }
+        return manifest
+    }
+
+    private static func discoverExistingReleaseGist(token: String) async throws -> String? {
+        let req = makeGitHubRequest(url: URL(string: "https://api.github.com/gists?per_page=100")!, method: "GET", token: token)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard ((resp as? HTTPURLResponse)?.statusCode ?? 0) == 200,
+              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return nil
+        }
+        for item in list {
+            let desc = (item["description"] as? String) ?? ""
+            if desc.contains(releaseGistMarker), let gid = item["id"] as? String, !gid.isEmpty {
+                return gid
+            }
+        }
+        return nil
+    }
+
+    private static func upsertReleaseGist(
+        token: String,
+        existingGistId: String,
+        version: String,
+        sha256: String,
+        chunks: [String]
+    ) async throws -> String {
+        var filesPayload: [String: Any] = [
+            "00-RELEASE.md": [
+                "content": "# Token Usage Monitor Private Release Channel\nLatest: v\(version)\nSHA-256: `\(sha256)`\nChunks: \(chunks.count)\n"
+            ]
+        ]
+        for (i, c) in chunks.enumerated() {
+            let name = String(format: "%@%02d.b64", chunkPrefix, i)
+            filesPayload[name] = ["content": c]
+        }
+
+        if !existingGistId.isEmpty {
+            // Clean up any leftover higher-index chunks from older larger releases
+            let getReq = makeGitHubRequest(url: URL(string: "https://api.github.com/gists/\(existingGistId)")!, method: "GET", token: token)
+            if let (gData, gResp) = try? await URLSession.shared.data(for: getReq),
+               ((gResp as? HTTPURLResponse)?.statusCode ?? 0) == 200,
+               let gObj = try? JSONSerialization.jsonObject(with: gData) as? [String: Any],
+               let oldFiles = gObj["files"] as? [String: Any] {
+                for oldKey in oldFiles.keys where oldKey.hasPrefix(chunkPrefix) && filesPayload[oldKey] == nil {
+                    filesPayload[oldKey] = NSNull()
+                }
+            }
+
+            let body = try JSONSerialization.data(withJSONObject: ["files": filesPayload])
+            let req = makeGitHubRequest(url: URL(string: "https://api.github.com/gists/\(existingGistId)")!, method: "PATCH", token: token, body: body)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else {
+                let msg = String(data: data.prefix(160), encoding: .utf8) ?? "HTTP \(code)"
+                throw AppUpdateError.httpError(code, msg)
+            }
+            return existingGistId
+        } else {
+            let payload: [String: Any] = [
+                "description": releaseGistMarker,
+                "public": false,
+                "files": filesPayload
+            ]
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let req = makeGitHubRequest(url: URL(string: "https://api.github.com/gists")!, method: "POST", token: token, body: body)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let newId = obj["id"] as? String, !newId.isEmpty else {
+                let msg = String(data: data.prefix(160), encoding: .utf8) ?? "HTTP \(code)"
+                throw AppUpdateError.httpError(code, msg)
+            }
+            return newId
+        }
+    }
+
+    // MARK: Process Helpers
+
+    private static func runTool(_ launchPath: String, _ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: launchPath)
+        p.arguments = args
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+
+    private static func launchDetachedSwapAndRestart(
+        currentPID: Int32,
+        targetAppPath: String,
+        stagedAppPath: String,
+        workDirPath: String
+    ) throws {
+        let backupPath = targetAppPath + ".updating-backup"
+        let script = """
+        OLD_PID="$1"
+        TARGET_APP="$2"
+        STAGED_APP="$3"
+        BACKUP_APP="$4"
+        WORK_DIR="$5"
+
+        i=0
+        while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+
+        rm -rf "$BACKUP_APP"
+        if mv "$TARGET_APP" "$BACKUP_APP"; then
+            if ditto "$STAGED_APP" "$TARGET_APP"; then
+                xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true
+                rm -rf "$BACKUP_APP" "$WORK_DIR"
+                open "$TARGET_APP"
+                exit 0
+            else
+                rm -rf "$TARGET_APP"
+                mv "$BACKUP_APP" "$TARGET_APP"
+            fi
+        fi
+        open "$TARGET_APP"
+        rm -rf "$WORK_DIR"
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script, "updater", "\(currentPID)", targetAppPath, stagedAppPath, backupPath, workDirPath]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+    }
+}

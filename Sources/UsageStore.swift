@@ -1,0 +1,1496 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+import UserNotifications
+
+@MainActor
+final class UsageStore: ObservableObject {
+    static let shared = UsageStore(autoStart: true)
+
+    /// Global numbers for the menu bar panel: all providers, all synced devices, 30 days, no search.
+    @Published var overview: DashboardSnapshot?
+    /// Dashboard numbers honoring the filters below.
+    @Published var snapshot: DashboardSnapshot?
+    @Published var isRefreshing = false
+
+    @Published var providerFilter: ProviderFilter = .all { didSet { reaggregate() } }
+    @Published var deviceFilter: String = "all" { didSet { reaggregate() } }
+    @Published var daysWindow: DaysWindow = .d30 {
+        didSet {
+            clearAllChartSelections()
+            reaggregate()
+        }
+    }
+    @Published var projectFilter: String? = nil { didSet { reaggregate() } }
+    @Published var dayFilter: Date? = nil { didSet { reaggregate() } }
+    @Published var hourFilter: Int? = nil { didSet { reaggregate() } }
+    @Published var modelFilter: String? = nil { didSet { reaggregate() } }
+    @Published var hideAutomatedSessions: Bool {
+        didSet {
+            UserDefaults.standard.set(hideAutomatedSessions, forKey: "hideAutomatedSessions")
+            reaggregate()
+        }
+    }
+    @Published var search: String = "" { didSet { scheduleSearch() } }
+
+    // UI state (kept here because @State macros are unavailable in the CLI toolchain)
+    @Published var page: SidebarPage? = .overview
+    @Published var chartMode: ChartStackMode = .provider
+    @Published var popoverProjectScope: PopoverProjectScope = .today
+    @Published var popoverTrendScope: PopoverTrendScope = .todayHourly {
+        didSet {
+            popoverPinnedDay = nil
+            popoverHoveredDay = nil
+            popoverLatchedDay = nil
+            popoverPinnedHour = nil
+            popoverHoveredHour = nil
+            popoverLatchedHour = nil
+        }
+    }
+    @Published var pinnedDay: Date?
+    @Published var hoveredDay: Date?
+    @Published var latchedDay: Date?
+    @Published var pinnedHour: Int?
+    @Published var hoveredHour: Int?
+    @Published var latchedHour: Int?
+    @Published var isHoveringChartTooltip: Bool = false
+    @Published var popoverPinnedDay: Date?
+    @Published var popoverHoveredDay: Date?
+    @Published var popoverLatchedDay: Date?
+    @Published var popoverPinnedHour: Int?
+    @Published var popoverHoveredHour: Int?
+    @Published var popoverLatchedHour: Int?
+
+    private var lastChartHoverPoint: CGPoint?
+    private var chartHoverSettleTask: Task<Void, Never>?
+    private var lastPopoverHoverPoint: CGPoint?
+    private var popoverHoverSettleTask: Task<Void, Never>?
+    @Published var selectedSessionId: String? = nil
+    @Published var projectSort: [KeyPathComparator<ProjectRow>] = [KeyPathComparator(\ProjectRow.totalTokens, order: .reverse)]
+    @Published var sessionSort: [KeyPathComparator<SessionRow>] = [KeyPathComparator(\SessionRow.updatedAt, order: .reverse)]
+    @Published var modelSort: [KeyPathComparator<ModelRow>] = [KeyPathComparator(\ModelRow.totalTokens, order: .reverse)]
+
+    @Published var quotaNotificationsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(quotaNotificationsEnabled, forKey: "quotaNotificationsEnabled")
+            if quotaNotificationsEnabled { requestNotificationPermissionIfNeeded() }
+        }
+    }
+    @Published var globalHotkeyEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(globalHotkeyEnabled, forKey: "globalHotkeyEnabled")
+            configureGlobalHotkeyIfLive()
+        }
+    }
+    @Published var dockMode: DockVisibilityMode {
+        didSet {
+            UserDefaults.standard.set(dockMode.rawValue, forKey: "dockVisibilityMode")
+            applyActivationPolicy()
+        }
+    }
+
+    @Published var menuBarStyle: MenuBarDisplayStyle {
+        didSet { UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "menuBarStyle") }
+    }
+    @Published var refreshIntervalSeconds: Int {
+        didSet {
+            UserDefaults.standard.set(refreshIntervalSeconds, forKey: "refreshIntervalSeconds")
+            restartTimer()
+        }
+    }
+    @Published var launchAtLogin = false
+
+    // MARK: Multi-Device GitHub Secret Gist Sync State
+    let localDeviceId: String
+    @Published var localDeviceName: String {
+        didSet {
+            UserDefaults.standard.set(localDeviceName, forKey: "syncDeviceName")
+            rebuildMergedScanAndAggregate()
+        }
+    }
+    @Published var gistSyncEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(gistSyncEnabled, forKey: "gistSyncEnabled")
+            rebuildMergedScanAndAggregate()
+            if gistSyncEnabled {
+                triggerAutoGistSyncIfNeeded(force: true)
+            }
+        }
+    }
+    @Published var gistId: String {
+        didSet {
+            let clean = GistSyncService.normalizeGistId(gistId)
+            if clean != gistId {
+                gistId = clean
+                return
+            }
+            UserDefaults.standard.set(clean, forKey: "syncGistId")
+        }
+    }
+    @Published var githubToken: String {
+        didSet {
+            LocalTokenStore.saveToken(githubToken)
+        }
+    }
+    @Published var githubUsername: String {
+        didSet {
+            UserDefaults.standard.set(githubUsername, forKey: "syncGithubUsername")
+        }
+    }
+    @Published var awaitingBrowserToken = false
+    @Published var showAdvancedGistOptions = false
+    @Published var manualTokenDraft = ""
+    @Published var isSyncingGist = false
+    @Published var lastGistSyncDate: Date?
+    @Published var gistStatusText: String = ""
+    @Published var gistStatusIsError = false
+    @Published var syncedPeerCount: Int = 0
+
+    // MARK: Private Gist In-App Self-Update State
+    @Published var latestReleaseManifest: ReleaseManifest?
+    @Published var availableUpdate: ReleaseManifest?
+    @Published var isCheckingUpdate = false
+    @Published var isUpdatingApp = false
+    @Published var isPublishingUpdate = false
+    @Published var updateStatusText: String = ""
+    @Published var updateStatusIsError = false
+    @Published var upgradedToastVersion: String? = nil
+
+    // MARK: Cloud-Synced Peer Device Aliasing & Management
+    @Published var deviceAliases: [String: String] = [:]
+    @Published var editingAliasDeviceId: String? = nil
+    @Published var aliasDraftText: String = ""
+    @Published var confirmingDeleteDeviceId: String? = nil
+
+    var isGitHubConnected: Bool {
+        !githubToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !gistId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var openDashboardAction: (() -> Void)?
+    var openSettingsAction: (() -> Void)?
+    var dismissPopoverAction: (() -> Void)?
+    weak var menuBarPopoverWindow: NSWindow?
+
+    private let engine = UsageCollectorEngine()
+    private let worker = DispatchQueue(label: "token-usage-monitor.worker", qos: .userInitiated)
+    private var rawLocalScan: ScanResult?
+    private var lastMergedScan: ScanResult?
+    private var cachedPeers: [DeviceSyncSnapshot] = []
+    private var timer: Timer?
+    private var gistTimer: Timer?
+    private var agyCliTimer: Timer?
+    private var isRefreshingAgyCli = false
+    private var searchWork: DispatchWorkItem?
+    private var appActiveObserver: NSObjectProtocol?
+    private var winOpenObserver: NSObjectProtocol?
+    private var winCloseObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var isSystemSleeping = false
+    private let liveMode: Bool
+    private var baselinePasteboardCount: Int = 0
+    private var awaitingSince: Date?
+
+    private static let launchAgentLabel = "com.growthos.token-usage-monitor"
+    private static var launchAgentURL: URL {
+        URL(fileURLWithPath: NSString(string: "~/Library/LaunchAgents/\(launchAgentLabel).plist").expandingTildeInPath)
+    }
+
+    init(autoStart: Bool) {
+        self.liveMode = autoStart
+        let d = UserDefaults.standard
+        let devId = GistSyncService.defaultDeviceId()
+        self.localDeviceId = devId
+        self.localDeviceName = GistSyncService.defaultDeviceName()
+        self.gistSyncEnabled = d.bool(forKey: "gistSyncEnabled")
+        self.gistId = d.string(forKey: "syncGistId") ?? ""
+        self.githubToken = autoStart ? LocalTokenStore.loadToken() : ""
+        self.githubUsername = d.string(forKey: "syncGithubUsername") ?? ""
+        let savedEpoch = d.double(forKey: "lastGistSyncEpoch")
+        if savedEpoch > 0 {
+            self.lastGistSyncDate = Date(timeIntervalSince1970: savedEpoch)
+        }
+
+        hideAutomatedSessions = d.bool(forKey: "hideAutomatedSessions")
+        quotaNotificationsEnabled = d.object(forKey: "quotaNotificationsEnabled") == nil ? true : d.bool(forKey: "quotaNotificationsEnabled")
+        globalHotkeyEnabled = d.object(forKey: "globalHotkeyEnabled") == nil ? true : d.bool(forKey: "globalHotkeyEnabled")
+        if let rawDock = d.string(forKey: "dockVisibilityMode"), let parsedDock = DockVisibilityMode(rawValue: rawDock) {
+            dockMode = parsedDock
+        } else if let legacyDock = d.object(forKey: "showDockIcon") as? Bool {
+            dockMode = legacyDock ? .smart : .menuBarOnly
+        } else {
+            dockMode = .smart
+        }
+        if let savedAliases = d.dictionary(forKey: "deviceAliasesDict") as? [String: String] {
+            deviceAliases = savedAliases
+        }
+        menuBarStyle = MenuBarDisplayStyle(rawValue: d.string(forKey: "menuBarStyle") ?? "") ?? .todayAndTripleQuota
+        let iv = d.integer(forKey: "refreshIntervalSeconds")
+        refreshIntervalSeconds = iv > 0 ? iv : 30
+        launchAtLogin = FileManager.default.fileExists(atPath: Self.launchAgentURL.path)
+
+        let loadedPeers = GistSyncService.loadCachedPeers(excludingDeviceId: devId)
+        self.cachedPeers = loadedPeers
+        self.syncedPeerCount = loadedPeers.count
+
+        if autoStart {
+            checkPostUpgradeToast(defaults: d)
+            configureGlobalHotkeyIfLive()
+            registerWindowLifecycleObservers()
+            if quotaNotificationsEnabled { requestNotificationPermissionIfNeeded() }
+            refresh()
+            restartTimer()
+            startGistTimer()
+            startAgyCliQuotaTimer()
+            registerAppActivationObserver()
+            registerSleepWakeObservers()
+            if gistSyncEnabled && !gistId.isEmpty && !githubToken.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    self?.syncGistNow(silent: true)
+                }
+            }
+        }
+    }
+
+    private func checkPostUpgradeToast(defaults d: UserDefaults) {
+        let curVer = AppUpdater.currentVersion
+        let prevVer = d.string(forKey: "lastLaunchedAppVersion")
+        let hadPriorInstall = prevVer != nil || !gistId.isEmpty || d.object(forKey: "menuBarStyle") != nil
+        if hadPriorInstall && prevVer != curVer {
+            upgradedToastVersion = curVer
+            DispatchQueue.main.asyncAfter(deadline: .now() + 18.0) { [weak self] in
+                if self?.upgradedToastVersion == curVer {
+                    self?.upgradedToastVersion = nil
+                }
+            }
+        }
+        d.set(curVer, forKey: "lastLaunchedAppVersion")
+    }
+
+    func dismissUpgradedToast() {
+        upgradedToastVersion = nil
+    }
+
+    private func configureGlobalHotkeyIfLive() {
+        guard liveMode else { return }
+        GlobalHotkeyManager.shared.configure(enabled: globalHotkeyEnabled) { [weak self] in
+            self?.toggleDashboardFromHotkey()
+        }
+    }
+
+    private func registerWindowLifecycleObservers() {
+        winOpenObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let win = note.object as? NSWindow else { return }
+            let id = win.identifier?.rawValue ?? ""
+            if id.hasPrefix("dashboard") || id.hasPrefix("settings") {
+                Task { @MainActor in self?.applyActivationPolicy() }
+            }
+        }
+        winCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let win = note.object as? NSWindow else { return }
+            let id = win.identifier?.rawValue ?? ""
+            if id.hasPrefix("dashboard") || id.hasPrefix("settings") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    Task { @MainActor in self?.applyActivationPolicy() }
+                }
+            }
+        }
+    }
+
+    private func registerSleepWakeObservers() {
+        let wsNC = NSWorkspace.shared.notificationCenter
+        sleepObserver = wsNC.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSystemSleeping = true
+                self.timer?.invalidate()
+                self.gistTimer?.invalidate()
+                self.agyCliTimer?.invalidate()
+            }
+        }
+        wakeObserver = wsNC.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSystemSleeping = false
+                self.restartTimer()
+                self.startGistTimer()
+                self.startAgyCliQuotaTimer()
+                self.refresh(force: false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    self?.refreshAgyCloudQuotaInBackground()
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { [weak self] in
+                    self?.triggerAutoGistSyncIfNeeded(force: false)
+                }
+            }
+        }
+    }
+
+    private func registerAppActivationObserver() {
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkClipboardAfterBrowserAuth()
+            }
+        }
+    }
+
+    // MARK: Refresh & Aggregation
+
+    func refresh(force: Bool = false) {
+        if isSystemSleeping && !force { return }
+        if isRefreshing && !force { return }
+        isRefreshing = true
+        let days = daysWindow, prov = providerFilter, devF = deviceFilter, q = search
+        let projF = projectFilter, dayF = dayFilter, hrF = hourFilter, modF = modelFilter, hideAuto = hideAutomatedSessions
+        let aliases = deviceAliases
+        let eng = engine
+        let locId = localDeviceId
+        let locName = localDeviceName
+        let peers = gistSyncEnabled ? cachedPeers : []
+
+        worker.async { [weak self] in
+            let raw = eng.scan(forceReloadAll: force)
+            let merged = eng.mergeWithPeers(localScan: raw, localDeviceId: locId, localDeviceName: locName, peers: peers, deviceAliases: aliases)
+            let ov = eng.aggregate(merged, daysWindow: .d30, providerFilter: .all, deviceFilter: "all", search: "")
+            let snap = eng.aggregate(merged, daysWindow: days, providerFilter: prov, deviceFilter: devF, projectFilter: projF, dayFilter: dayF, hourFilter: hrF, modelFilter: modF, hideAutomatedSessions: hideAuto, search: q)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.rawLocalScan = raw
+                self.lastMergedScan = merged
+                self.overview = ov
+                self.snapshot = snap
+                self.isRefreshing = false
+                self.evaluateQuotaNotifications(ov)
+            }
+        }
+    }
+
+    /// Synchronous load used by the snapshot renderer.
+    func loadSynchronously(simulatedPeers: [DeviceSyncSnapshot]? = nil) {
+        let raw = engine.scan()
+        rawLocalScan = raw
+        let peers = simulatedPeers ?? (gistSyncEnabled ? cachedPeers : [])
+        syncedPeerCount = peers.count
+        let merged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId, localDeviceName: localDeviceName, peers: peers, deviceAliases: deviceAliases)
+        lastMergedScan = merged
+        overview = engine.aggregate(merged, daysWindow: .d30, providerFilter: .all, deviceFilter: "all", search: "")
+        snapshot = engine.aggregate(merged, daysWindow: daysWindow, providerFilter: providerFilter, deviceFilter: deviceFilter, projectFilter: projectFilter, dayFilter: dayFilter, hourFilter: hourFilter, modelFilter: modelFilter, hideAutomatedSessions: hideAutomatedSessions, search: search)
+    }
+
+    private func rebuildMergedScanAndAggregate() {
+        guard let raw = rawLocalScan else { return }
+        let peers = gistSyncEnabled ? cachedPeers : []
+        syncedPeerCount = peers.count
+        if !gistSyncEnabled && deviceFilter != "all" {
+            deviceFilter = "all"
+        }
+        let days = daysWindow, prov = providerFilter, devF = deviceFilter, q = search
+        let projF = projectFilter, dayF = dayFilter, hrF = hourFilter, modF = modelFilter, hideAuto = hideAutomatedSessions
+        let aliases = deviceAliases
+        let eng = engine
+        let locId = localDeviceId, locName = localDeviceName
+        worker.async { [weak self] in
+            let merged = eng.mergeWithPeers(localScan: raw, localDeviceId: locId, localDeviceName: locName, peers: peers, deviceAliases: aliases)
+            let ov = eng.aggregate(merged, daysWindow: .d30, providerFilter: .all, deviceFilter: "all", search: "")
+            let snap = eng.aggregate(merged, daysWindow: days, providerFilter: prov, deviceFilter: devF, projectFilter: projF, dayFilter: dayF, hourFilter: hrF, modelFilter: modF, hideAutomatedSessions: hideAuto, search: q)
+            DispatchQueue.main.async {
+                self?.lastMergedScan = merged
+                self?.overview = ov
+                self?.snapshot = snap
+            }
+        }
+    }
+
+    func reaggregateSynchronously() {
+        guard let merged = lastMergedScan else { return }
+        snapshot = engine.aggregate(
+            merged,
+            daysWindow: daysWindow,
+            providerFilter: providerFilter,
+            deviceFilter: deviceFilter,
+            projectFilter: projectFilter,
+            dayFilter: dayFilter,
+            hourFilter: hourFilter,
+            modelFilter: modelFilter,
+            hideAutomatedSessions: hideAutomatedSessions,
+            search: search
+        )
+    }
+
+    private func reaggregate() {
+        guard let merged = lastMergedScan else { refresh(); return }
+        let days = daysWindow, prov = providerFilter, devF = deviceFilter, q = search, eng = engine
+        let projF = projectFilter, dayF = dayFilter, hrF = hourFilter, modF = modelFilter, hideAuto = hideAutomatedSessions
+        worker.async { [weak self] in
+            let snap = eng.aggregate(merged, daysWindow: days, providerFilter: prov, deviceFilter: devF, projectFilter: projF, dayFilter: dayF, hourFilter: hrF, modelFilter: modF, hideAutomatedSessions: hideAuto, search: q)
+            DispatchQueue.main.async { self?.snapshot = snap }
+        }
+    }
+
+    // MARK: Drill-Down & Session Context Inspector Helpers
+
+    func openDashboardAndDrillToProject(_ projectName: String, todayOnly: Bool) {
+        if todayOnly {
+            dayFilter = Formatters.calendarUTC8.startOfDay(for: Date())
+        } else {
+            dayFilter = nil
+        }
+        projectFilter = projectName
+        selectedSessionId = nil
+        page = .sessions
+        openDashboard()
+    }
+
+    func openDashboardAndDrillToDay(_ date: Date) {
+        drillDownToDay(date)
+        openDashboard()
+    }
+
+    func openDashboardAndDrillToHour(_ hour: Int) {
+        drillDownToTodayHour(hour)
+        openDashboard()
+    }
+
+    func drillDownToProject(_ projectName: String) {
+        projectFilter = projectName
+        dayFilter = nil
+        hourFilter = nil
+        modelFilter = nil
+        selectedSessionId = nil
+        page = .sessions
+    }
+
+    func drillDownToDay(_ date: Date) {
+        dayFilter = Formatters.calendarUTC8.startOfDay(for: date)
+        hourFilter = nil
+        projectFilter = nil
+        modelFilter = nil
+        clearAllChartSelections()
+        selectedSessionId = nil
+        page = .sessions
+    }
+
+    func drillDownToTodayHour(_ hour: Int) {
+        dayFilter = Formatters.calendarUTC8.startOfDay(for: Date())
+        hourFilter = hour
+        clearAllChartSelections()
+        selectedSessionId = nil
+        page = .sessions
+    }
+
+    // MARK: Resilient Chart Hover, Sticky Non-Empty Latch & Click-to-Pin
+
+    func clearAllChartSelections() {
+        chartHoverSettleTask?.cancel()
+        chartHoverSettleTask = nil
+        lastChartHoverPoint = nil
+        pinnedDay = nil
+        hoveredDay = nil
+        latchedDay = nil
+        pinnedHour = nil
+        hoveredHour = nil
+        latchedHour = nil
+        isHoveringChartTooltip = false
+
+        popoverHoverSettleTask?.cancel()
+        popoverHoverSettleTask = nil
+        lastPopoverHoverPoint = nil
+        popoverPinnedDay = nil
+        popoverHoveredDay = nil
+        popoverLatchedDay = nil
+        popoverPinnedHour = nil
+        popoverHoveredHour = nil
+        popoverLatchedHour = nil
+    }
+
+    func clearUnpinnedChartHover() {
+        chartHoverSettleTask?.cancel()
+        chartHoverSettleTask = nil
+        lastChartHoverPoint = nil
+        hoveredDay = nil
+        latchedDay = nil
+        hoveredHour = nil
+        latchedHour = nil
+        isHoveringChartTooltip = false
+    }
+
+    func onChartPlotHoverEnded() {
+        chartHoverSettleTask?.cancel()
+        chartHoverSettleTask = nil
+        lastChartHoverPoint = nil
+        hoveredDay = nil
+        hoveredHour = nil
+    }
+
+    func updateChartHoverHour(_ h: Int?, location: CGPoint) {
+        guard !isHoveringChartTooltip else { return }
+        let prev = lastChartHoverPoint
+        lastChartHoverPoint = location
+        if hoveredHour != h { hoveredHour = h }
+
+        guard let h, let bins = snapshot?.hourly, (0..<bins.count).contains(h), bins[h].bucket.calls > 0 else {
+            chartHoverSettleTask?.cancel()
+            chartHoverSettleTask = nil
+            return
+        }
+        if latchedHour == nil || latchedHour == h {
+            chartHoverSettleTask?.cancel()
+            chartHoverSettleTask = nil
+            if latchedHour != h { latchedHour = h }
+            return
+        }
+        let dy = prev.map { location.y - $0.y } ?? 0
+        chartHoverSettleTask?.cancel()
+        if dy < -1.5 {
+            chartHoverSettleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 95_000_000)
+                guard !Task.isCancelled, let self, !self.isHoveringChartTooltip else { return }
+                if self.hoveredHour == h {
+                    self.latchedHour = h
+                }
+            }
+        } else {
+            latchedHour = h
+        }
+    }
+
+    func updateChartHoverDay(_ d: Date?, location: CGPoint) {
+        guard !isHoveringChartTooltip else { return }
+        let prev = lastChartHoverPoint
+        lastChartHoverPoint = location
+        if hoveredDay != d { hoveredDay = d }
+
+        guard let d,
+              let pt = snapshot?.dailySeries.first(where: { Formatters.calendarUTC8.isDate($0.date, inSameDayAs: d) }),
+              pt.bucket.calls > 0 else {
+            chartHoverSettleTask?.cancel()
+            chartHoverSettleTask = nil
+            return
+        }
+        let alreadySame = latchedDay.map { Formatters.calendarUTC8.isDate($0, inSameDayAs: pt.date) } ?? false
+        if latchedDay == nil || alreadySame {
+            chartHoverSettleTask?.cancel()
+            chartHoverSettleTask = nil
+            if !alreadySame { latchedDay = pt.date }
+            return
+        }
+        let dy = prev.map { location.y - $0.y } ?? 0
+        chartHoverSettleTask?.cancel()
+        if dy < -1.5 {
+            let targetDate = pt.date
+            chartHoverSettleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 95_000_000)
+                guard !Task.isCancelled, let self, !self.isHoveringChartTooltip else { return }
+                if let cur = self.hoveredDay, Formatters.calendarUTC8.isDate(cur, inSameDayAs: targetDate) {
+                    self.latchedDay = targetDate
+                }
+            }
+        } else {
+            latchedDay = pt.date
+        }
+    }
+
+    func clearUnpinnedPopoverHover() {
+        popoverHoverSettleTask?.cancel()
+        popoverHoverSettleTask = nil
+        lastPopoverHoverPoint = nil
+        popoverHoveredDay = nil
+        popoverLatchedDay = nil
+        popoverHoveredHour = nil
+        popoverLatchedHour = nil
+    }
+
+    func onPopoverPlotHoverEnded() {
+        popoverHoverSettleTask?.cancel()
+        popoverHoverSettleTask = nil
+        lastPopoverHoverPoint = nil
+        popoverHoveredDay = nil
+        popoverHoveredHour = nil
+    }
+
+    func updatePopoverHoverHour(_ h: Int?, location: CGPoint, bins: [HourBin]) {
+        let prev = lastPopoverHoverPoint
+        lastPopoverHoverPoint = location
+        if popoverHoveredHour != h { popoverHoveredHour = h }
+
+        guard let h, (0..<bins.count).contains(h), bins[h].bucket.calls > 0 else {
+            popoverHoverSettleTask?.cancel()
+            popoverHoverSettleTask = nil
+            return
+        }
+        if popoverLatchedHour == nil || popoverLatchedHour == h {
+            popoverHoverSettleTask?.cancel()
+            popoverHoverSettleTask = nil
+            if popoverLatchedHour != h { popoverLatchedHour = h }
+            return
+        }
+        let dy = prev.map { location.y - $0.y } ?? 0
+        popoverHoverSettleTask?.cancel()
+        if dy < -1.5 {
+            popoverHoverSettleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 95_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if self.popoverHoveredHour == h {
+                    self.popoverLatchedHour = h
+                }
+            }
+        } else {
+            popoverLatchedHour = h
+        }
+    }
+
+    func updatePopoverHoverDay(_ d: Date?, location: CGPoint, days: [DailyPoint]) {
+        let prev = lastPopoverHoverPoint
+        lastPopoverHoverPoint = location
+        if popoverHoveredDay != d { popoverHoveredDay = d }
+
+        guard let d,
+              let pt = days.first(where: { Formatters.calendarUTC8.isDate($0.date, inSameDayAs: d) }),
+              pt.bucket.calls > 0 else {
+            popoverHoverSettleTask?.cancel()
+            popoverHoverSettleTask = nil
+            return
+        }
+        let alreadySame = popoverLatchedDay.map { Formatters.calendarUTC8.isDate($0, inSameDayAs: pt.date) } ?? false
+        if popoverLatchedDay == nil || alreadySame {
+            popoverHoverSettleTask?.cancel()
+            popoverHoverSettleTask = nil
+            if !alreadySame { popoverLatchedDay = pt.date }
+            return
+        }
+        let dy = prev.map { location.y - $0.y } ?? 0
+        popoverHoverSettleTask?.cancel()
+        if dy < -1.5 {
+            let targetDate = pt.date
+            popoverHoverSettleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 95_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if let cur = self.popoverHoveredDay, Formatters.calendarUTC8.isDate(cur, inSameDayAs: targetDate) {
+                    self.popoverLatchedDay = targetDate
+                }
+            }
+        } else {
+            popoverLatchedDay = pt.date
+        }
+    }
+
+    func drillDownToModel(_ modelName: String) {
+        modelFilter = modelName
+        selectedSessionId = nil
+        page = .sessions
+    }
+
+    func clearSessionDrillFilters() {
+        projectFilter = nil
+        dayFilter = nil
+        hourFilter = nil
+        modelFilter = nil
+    }
+
+    var inspectedSession: SessionRow? {
+        guard let sid = selectedSessionId else { return nil }
+        return snapshot?.sessions.first(where: { $0.id == sid })
+    }
+
+    var inspectedSessionSteps: [SessionStepPoint] {
+        guard let sel = inspectedSession, let merged = lastMergedScan else { return [] }
+        return engine.stepSeries(for: sel.sessionId, provider: sel.provider, in: merged)
+    }
+
+    func copyRemoteSyncSetupCommand() {
+        let gidArg = gistId.isEmpty ? "" : " --gist-id \(gistId)"
+        let cmd = """
+        # 在远端 Linux / 另一台机器执行一次即可（每 10 分钟后台增量同步脱敏快照）
+        TOKEN_USAGE_GIST_TOKEN='<粘贴同一条 gist Token>' python3 ~/.gemini/config/plugins/token-usage-monitor/lib/gist_sync.py\(gidArg)
+        """
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        gistStatusIsError = false
+        gistStatusText = "已复制远端机器同步命令（将 <粘贴同一条 gist Token> 替换后运行即可自动汇入）"
+    }
+
+    private func scheduleSearch() {
+        searchWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.reaggregate() }
+        }
+        searchWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: w)
+    }
+
+    private func restartTimer() {
+        timer?.invalidate()
+        guard refreshIntervalSeconds > 0 else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(refreshIntervalSeconds), repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    private func startGistTimer() {
+        gistTimer?.invalidate()
+        gistTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.triggerAutoGistSyncIfNeeded(force: false) }
+        }
+    }
+
+    private func startAgyCliQuotaTimer() {
+        agyCliTimer?.invalidate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.refreshAgyCloudQuotaInBackground()
+        }
+        agyCliTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshAgyCloudQuotaInBackground() }
+        }
+    }
+
+    private func refreshAgyCloudQuotaInBackground() {
+        guard !isSystemSleeping, !isRefreshingAgyCli else { return }
+        isRefreshingAgyCli = true
+        let eng = engine
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let updated = eng.refreshAgyQuotasViaCLIIfAvailable()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isRefreshingAgyCli = false
+                if updated {
+                    self.refresh(force: false)
+                }
+            }
+        }
+    }
+
+    // MARK: One-Click GitHub Auth & Auto-Discovery Actions
+
+    /// Opens GitHub's pre-filled token page (`scopes=gist`) and watches clipboard on return so user never has to paste or configure Gist ID.
+    func startOneClickGitHubSetup() {
+        baselinePasteboardCount = NSPasteboard.general.changeCount
+        awaitingBrowserToken = true
+        awaitingSince = Date()
+        gistStatusIsError = false
+        gistStatusText = "已在浏览器打开 GitHub：点网页底部绿色 Generate token 并复制，切回本窗口即自动完成绑定"
+        NSWorkspace.shared.open(GistSyncService.tokenCreationURL)
+    }
+
+    func cancelAwaitingBrowserToken() {
+        awaitingBrowserToken = false
+        awaitingSince = nil
+        gistStatusText = ""
+        gistStatusIsError = false
+    }
+
+    private func checkClipboardAfterBrowserAuth() {
+        guard awaitingBrowserToken, !isSyncingGist else { return }
+        // Expire waiting mode after 10 minutes
+        if let since = awaitingSince, Date().timeIntervalSince(since) > 600 {
+            awaitingBrowserToken = false
+            return
+        }
+        let pb = NSPasteboard.general
+        guard pb.changeCount != baselinePasteboardCount,
+              let copied = pb.string(forType: .string),
+              let detected = GistSyncService.extractPrefixedGitHubToken(copied) else {
+            return
+        }
+        baselinePasteboardCount = pb.changeCount
+        connectWithToken(detected)
+    }
+
+    func pasteTokenFromClipboardAndConnect() {
+        let copied = NSPasteboard.general.string(forType: .string) ?? ""
+        let trimmed = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            gistStatusIsError = true
+            gistStatusText = "剪贴板为空，请先复制 GitHub Token"
+            return
+        }
+        connectWithToken(trimmed)
+    }
+
+    func connectWithToken(_ rawToken: String) {
+        guard !isSyncingGist else { return }
+        let tok = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tok.isEmpty else {
+            gistStatusIsError = true
+            gistStatusText = GistSyncError.missingToken.localizedDescription
+            return
+        }
+
+        isSyncingGist = true
+        gistStatusIsError = false
+        gistStatusText = "正在验证 GitHub 账号并自动匹配同步账本…"
+
+        let raw = rawLocalScan ?? engine.scan()
+        rawLocalScan = raw
+        let tagged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId, localDeviceName: localDeviceName, peers: [])
+        let localSnap = GistSyncService.buildLocalSnapshot(from: tagged, deviceId: localDeviceId, deviceName: localDeviceName)
+        let preferredGid = gistId
+
+        Task {
+            do {
+                let result = try await GistSyncService.connectAndAutoSetup(
+                    token: tok,
+                    preferredGistId: preferredGid,
+                    localSnapshot: localSnap
+                )
+                self.githubToken = tok
+                self.githubUsername = result.username
+                self.gistId = result.gistId
+                self.cachedPeers = result.peers
+                self.syncedPeerCount = result.peers.count
+                self.gistSyncEnabled = true
+                self.awaitingBrowserToken = false
+                self.manualTokenDraft = ""
+                let now = Date()
+                self.lastGistSyncDate = now
+                UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "lastGistSyncEpoch")
+                self.gistStatusIsError = false
+                if result.createdNew {
+                    self.gistStatusText = "已连接 @\(result.username) · 已自动创建私密同步账本（其他机器登录同账号即自动配对）"
+                } else if result.peers.isEmpty {
+                    self.gistStatusText = "已连接 @\(result.username) · 已关联已有同步账本"
+                } else {
+                    self.gistStatusText = "已连接 @\(result.username) · 已自动配对并汇总另外 \(result.peers.count) 台设备"
+                }
+                self.rebuildMergedScanAndAggregate()
+            } catch {
+                self.gistStatusIsError = true
+                self.gistStatusText = error.localizedDescription
+            }
+            self.isSyncingGist = false
+        }
+    }
+
+    func migrateLegacyKeychainToken() {
+        if let migrated = LocalTokenStore.migrateAndDeleteLegacyKeychainItem() {
+            connectWithToken(migrated)
+        } else {
+            gistStatusIsError = true
+            gistStatusText = "未能从旧钥匙串读取 Token，请直接粘贴或点击「去 GitHub 一键生成…」"
+        }
+    }
+
+    func disconnectGitHub() {
+        githubToken = ""
+        githubUsername = ""
+        gistSyncEnabled = false
+        awaitingBrowserToken = false
+        manualTokenDraft = ""
+        gistStatusIsError = false
+        gistStatusText = "已断开 GitHub 连接"
+        rebuildMergedScanAndAggregate()
+    }
+
+    private func triggerAutoGistSyncIfNeeded(force: Bool) {
+        guard gistSyncEnabled, !gistId.isEmpty, !githubToken.isEmpty else { return }
+        if !force, let last = lastGistSyncDate, Date().timeIntervalSince(last) < 540 { return }
+        syncGistNow(silent: !force)
+    }
+
+    func createSecretGist() {
+        guard !isSyncingGist else { return }
+        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tok.isEmpty else {
+            gistStatusIsError = true
+            gistStatusText = GistSyncError.missingToken.localizedDescription
+            return
+        }
+        isSyncingGist = true
+        gistStatusIsError = false
+        gistStatusText = "正在创建私密 Gist 并上传本机快照…"
+
+        let raw = rawLocalScan ?? engine.scan()
+        rawLocalScan = raw
+        let tagged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId, localDeviceName: localDeviceName, peers: [])
+        let localSnap = GistSyncService.buildLocalSnapshot(from: tagged, deviceId: localDeviceId, deviceName: localDeviceName)
+
+        Task {
+            do {
+                let newId = try await GistSyncService.createSecretGist(token: tok, localSnapshot: localSnap)
+                self.gistId = newId
+                self.gistSyncEnabled = true
+                let now = Date()
+                self.lastGistSyncDate = now
+                UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "lastGistSyncEpoch")
+                self.gistStatusIsError = false
+                self.gistStatusText = "已创建私密 Gist（复制 Gist ID 到其他机器即可汇总）"
+            } catch {
+                self.gistStatusIsError = true
+                self.gistStatusText = error.localizedDescription
+            }
+            self.isSyncingGist = false
+        }
+    }
+
+    func syncGistNow(silent: Bool = false) {
+        guard !isSyncingGist else { return }
+        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gid = GistSyncService.normalizeGistId(gistId)
+        guard !tok.isEmpty else {
+            if !silent {
+                gistStatusIsError = true
+                gistStatusText = GistSyncError.missingToken.localizedDescription
+            }
+            return
+        }
+        guard !gid.isEmpty else {
+            if !silent {
+                gistStatusIsError = true
+                gistStatusText = GistSyncError.missingGistId.localizedDescription
+            }
+            return
+        }
+
+        isSyncingGist = true
+        if !silent {
+            gistStatusIsError = false
+            gistStatusText = "正在与 GitHub Gist 同步…"
+        }
+
+        let raw = rawLocalScan ?? engine.scan()
+        rawLocalScan = raw
+        let tagged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId, localDeviceName: localDeviceName, peers: [])
+        let localSnap = GistSyncService.buildLocalSnapshot(from: tagged, deviceId: localDeviceId, deviceName: localDeviceName)
+
+        Task {
+            do {
+                let res = try await GistSyncService.syncWithGistAndReadManifest(token: tok, gistId: gid, localSnapshot: localSnap)
+                let peers = res.peers
+                self.cachedPeers = peers
+                self.syncedPeerCount = peers.count
+                self.applyFetchedManifest(res.manifest)
+                if let cloudDir = res.directory {
+                    var mergedAliases = cloudDir.aliases
+                    for (k, v) in self.deviceAliases where mergedAliases[k] == nil {
+                        mergedAliases[k] = v
+                    }
+                    if mergedAliases != self.deviceAliases {
+                        self.deviceAliases = mergedAliases
+                        UserDefaults.standard.set(mergedAliases, forKey: "deviceAliasesDict")
+                    }
+                }
+                let now = Date()
+                self.lastGistSyncDate = now
+                UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "lastGistSyncEpoch")
+                self.gistStatusIsError = false
+                self.gistStatusText = peers.isEmpty
+                    ? "本机快照已上传（暂未发现其他设备文件）"
+                    : "同步完成 · 已汇总本机与另外 \(peers.count) 台设备"
+                self.rebuildMergedScanAndAggregate()
+            } catch {
+                self.gistStatusIsError = true
+                self.gistStatusText = error.localizedDescription
+            }
+            self.isSyncingGist = false
+        }
+    }
+
+    // MARK: In-App Direct Self-Update & Cloud Release Actions
+
+    func applyFetchedManifest(_ manifest: ReleaseManifest?) {
+        latestReleaseManifest = manifest
+        if let m = manifest, AppUpdater.isRemoteNewer(m) {
+            availableUpdate = m
+        } else {
+            availableUpdate = nil
+        }
+    }
+
+    func checkForUpdatesNow() {
+        guard !isCheckingUpdate, !isUpdatingApp else { return }
+        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gid = GistSyncService.normalizeGistId(gistId)
+        guard !tok.isEmpty, !gid.isEmpty else {
+            updateStatusIsError = true
+            updateStatusText = "请先完成上方 GitHub 一键连接后再检查在线更新"
+            return
+        }
+        isCheckingUpdate = true
+        updateStatusIsError = false
+        updateStatusText = "正在检查私密更新通道…"
+
+        Task {
+            do {
+                let manifest = try await GistSyncService.fetchReleaseManifestOnly(token: tok, gistId: gid)
+                self.applyFetchedManifest(manifest)
+                self.updateStatusIsError = false
+                if let upd = self.availableUpdate {
+                    self.updateStatusText = "发现新版本 v\(upd.version)，点击「一键升级并重启」即可自动完成更新"
+                } else {
+                    self.updateStatusText = "当前已是最新版本 v\(AppUpdater.currentVersion) (Build \(AppUpdater.currentBuild))"
+                }
+            } catch {
+                self.updateStatusIsError = true
+                self.updateStatusText = error.localizedDescription
+            }
+            self.isCheckingUpdate = false
+        }
+    }
+
+    func installAvailableUpdate() {
+        guard !isUpdatingApp, let cachedManifest = availableUpdate else { return }
+        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tok.isEmpty else {
+            updateStatusIsError = true
+            updateStatusText = AppUpdateError.missingToken.localizedDescription
+            return
+        }
+        let gid = GistSyncService.normalizeGistId(gistId)
+        isUpdatingApp = true
+        updateStatusIsError = false
+        updateStatusText = "正在校验云端最新清单…"
+
+        Task {
+            do {
+                var targetManifest = cachedManifest
+                if !gid.isEmpty, let fresh = try? await GistSyncService.fetchReleaseManifestOnly(token: tok, gistId: gid) {
+                    self.applyFetchedManifest(fresh)
+                    if AppUpdater.isRemoteNewer(fresh) {
+                        targetManifest = fresh
+                    } else {
+                        self.updateStatusIsError = false
+                        self.updateStatusText = "当前已是最新版本 v\(AppUpdater.currentVersion)"
+                        self.isUpdatingApp = false
+                        return
+                    }
+                }
+
+                let stageReporter: @Sendable (String) -> Void = { stageMsg in
+                    Task { @MainActor in
+                        self.updateStatusIsError = false
+                        self.updateStatusText = stageMsg
+                    }
+                }
+
+                do {
+                    try await AppUpdater.downloadVerifyAndInstall(
+                        manifest: targetManifest,
+                        token: tok,
+                        onStage: stageReporter
+                    )
+                } catch AppUpdateError.checksumMismatch {
+                    // Retry once after refreshing manifest in case another device republished chunks mid-flight
+                    if !gid.isEmpty {
+                        self.updateStatusText = "检测到云端包刚更新，正在拉取最新清单并重试…"
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        if let refreshed = try? await GistSyncService.fetchReleaseManifestOnly(token: tok, gistId: gid) {
+                            self.applyFetchedManifest(refreshed)
+                            targetManifest = refreshed
+                        }
+                    }
+                    try await AppUpdater.downloadVerifyAndInstall(
+                        manifest: targetManifest,
+                        token: tok,
+                        onStage: stageReporter
+                    )
+                }
+            } catch {
+                self.updateStatusIsError = true
+                self.updateStatusText = error.localizedDescription
+                self.isUpdatingApp = false
+            }
+        }
+    }
+
+    func publishCurrentAppToOtherDevices() {
+        guard !isPublishingUpdate, !isUpdatingApp else { return }
+        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gid = GistSyncService.normalizeGistId(gistId)
+        guard !tok.isEmpty, !gid.isEmpty else {
+            updateStatusIsError = true
+            updateStatusText = "请先绑定 GitHub 同步账本后再推送版本"
+            return
+        }
+        isPublishingUpdate = true
+        updateStatusIsError = false
+        updateStatusText = "正在准备推送本机版本 v\(AppUpdater.currentVersion)…"
+        let existingRelId = latestReleaseManifest?.releaseGistId
+        let devName = localDeviceName
+
+        Task {
+            do {
+                let published = try await AppUpdater.publishCurrentBundleToGistChannel(
+                    token: tok,
+                    syncGistId: gid,
+                    existingReleaseGistId: existingRelId,
+                    deviceName: devName,
+                    notes: "Token 用量监控 v\(AppUpdater.currentVersion) 在线升级包",
+                    onStage: { stageMsg in
+                        Task { @MainActor in
+                            self.updateStatusIsError = false
+                            self.updateStatusText = stageMsg
+                        }
+                    }
+                )
+                self.applyFetchedManifest(published)
+                self.updateStatusIsError = false
+                self.updateStatusText = "已推送 v\(published.version) 至私密更新通道，其他 Mac 将自动提示一键升级"
+            } catch {
+                self.updateStatusIsError = true
+                self.updateStatusText = error.localizedDescription
+            }
+            self.isPublishingUpdate = false
+        }
+    }
+
+    // MARK: Menu bar
+
+    var menuBarTitle: String {
+        guard let ov = overview else { return "" }
+        let today = Formatters.compactTokens(ov.today.totalTokens)
+        let oaPct: Int? = ov.rateLimit.flatMap { $0.primary != nil ? Int(round($0.peakEffectiveUsedPercent())) : nil }
+        let gPct: Int? = ov.agyRateLimit.flatMap { $0.primary != nil ? Int(round($0.peakEffectiveUsedPercent())) : nil }
+        let pPct: Int? = ov.agyPartnerRateLimit.flatMap { $0.primary != nil ? Int(round($0.peakEffectiveUsedPercent())) : nil }
+
+        let oaStr = oaPct.map { "OpenAI \($0)%" }
+        let googleDetailStr: String? = {
+            if let g = gPct, let p = pPct { return "Google \(g)%/\(p)%" }
+            if let g = gPct { return "Google \(g)%" }
+            if let p = pPct { return "Google \(p)%" }
+            return nil
+        }()
+        let googlePeakStr: String? = {
+            let vals = [gPct, pPct].compactMap { $0 }
+            guard let m = vals.max() else { return nil }
+            return "Google \(m)%"
+        }()
+
+        let detailParts = [oaStr, googleDetailStr].compactMap { $0 }
+        let detailJoined = detailParts.isEmpty ? nil : detailParts.joined(separator: " · ")
+
+        let peakParts = [oaStr, googlePeakStr].compactMap { $0 }
+        let peakJoined = peakParts.isEmpty ? nil : peakParts.joined(separator: " · ")
+
+        let allPcts = [oaPct, gPct, pPct].compactMap { $0 }
+        let highestPctStr = allPcts.max().map { "\($0)%" }
+
+        switch menuBarStyle {
+        case .compactGauge: return highestPctStr ?? ""
+        case .todayAndTripleQuota: return detailJoined.map { "\(today) · \($0)" } ?? today
+        case .todayAndDualQuota: return peakJoined.map { "\(today) · \($0)" } ?? today
+        case .todayAndQuota: return oaStr.map { "\(today) · \($0)" } ?? today
+        case .tripleQuotaOnly: return detailJoined ?? today
+        case .dualQuotaOnly: return peakJoined ?? today
+        case .todayOnly: return today
+        case .quotaOnly: return oaStr ?? today
+        case .iconOnly: return ""
+        }
+    }
+
+    // MARK: Native Quota Threshold & Full-Recovery Notifications
+
+    private struct QuotaAlertRecord: Codable {
+        var cycleTag: String
+        var notifiedTier: Int // 0 = none, 1 = >=80%, 2 = >=95%
+        var peakPercent: Double
+    }
+
+    private var canUseUserNotifications: Bool {
+        liveMode && Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    private func requestNotificationPermissionIfNeeded() {
+        guard canUseUserNotifications else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func evaluateQuotaNotifications(_ ov: DashboardSnapshot) {
+        guard quotaNotificationsEnabled, canUseUserNotifications else { return }
+        let d = UserDefaults.standard
+        let storeKey = "quotaAlertRecordsV1"
+        let isInitialSeed = (d.data(forKey: storeKey) == nil)
+        var records: [String: QuotaAlertRecord] = [:]
+        if let raw = d.data(forKey: storeKey),
+           let decoded = try? JSONDecoder().decode([String: QuotaAlertRecord].self, from: raw) {
+            records = decoded
+        }
+
+        let buckets: [(key: String, label: String, win: RateLimitWindowInfo?)] = [
+            ("openai-week", "OpenAI · Codex 每周限额", ov.rateLimit?.primary),
+            ("gemini-5h", "Google · Gemini 5 小时限额", ov.agyRateLimit?.primary),
+            ("gemini-week", "Google · Gemini 每周限额", ov.agyRateLimit?.secondary),
+            ("claude-5h", "Google · Claude & GPT 5 小时限额", ov.agyPartnerRateLimit?.primary),
+            ("claude-week", "Google · Claude & GPT 每周限额", ov.agyPartnerRateLimit?.secondary)
+        ]
+
+        var changed = isInitialSeed
+        for b in buckets {
+            guard let w = b.win else { continue }
+            let pct = w.effectiveUsedPercent()
+            let cycleTag: String = {
+                if let r = w.resetsAt, r > Date() {
+                    return String(Int((r.timeIntervalSince1970 / 600.0).rounded()))
+                }
+                return "idle"
+            }()
+            let tier: Int = pct >= 95.0 ? 2 : (pct >= 80.0 ? 1 : 0)
+
+            if isInitialSeed || records[b.key] == nil {
+                records[b.key] = QuotaAlertRecord(cycleTag: cycleTag, notifiedTier: tier, peakPercent: pct)
+                changed = true
+                continue
+            }
+
+            var prev = records[b.key]!
+            let resetOccurred = (prev.cycleTag != cycleTag && prev.cycleTag != "idle") || (prev.peakPercent >= 75.0 && pct < 5.0)
+
+            if resetOccurred {
+                if prev.peakPercent >= 75.0 && pct < 10.0 {
+                    postQuotaNotification(
+                        id: "\(b.key)-recovered-\(Int(Date().timeIntervalSince1970))",
+                        title: "额度已满血恢复",
+                        body: "\(b.label) 已重置归零，可继续满额使用。"
+                    )
+                }
+                prev = QuotaAlertRecord(cycleTag: cycleTag, notifiedTier: tier, peakPercent: pct)
+                records[b.key] = prev
+                changed = true
+                continue
+            }
+
+            if cycleTag != prev.cycleTag {
+                prev.cycleTag = cycleTag
+                changed = true
+            }
+            if pct > prev.peakPercent {
+                prev.peakPercent = pct
+                changed = true
+            }
+            if tier > prev.notifiedTier {
+                let pctInt = Int(pct.rounded())
+                let head = tier >= 2 ? "额度即将耗尽 (\(pctInt)%)" : "额度接近上限 (\(pctInt)%)"
+                postQuotaNotification(
+                    id: "\(b.key)-tier\(tier)-\(cycleTag)",
+                    title: head,
+                    body: "\(b.label) 已使用 \(pctInt)%（\(w.shortCountdownText())）。"
+                )
+                prev.notifiedTier = tier
+                changed = true
+            }
+            records[b.key] = prev
+        }
+
+        if changed, let encoded = try? JSONEncoder().encode(records) {
+            d.set(encoded, forKey: storeKey)
+        }
+    }
+
+    private func postQuotaNotification(id: String, title: String, body: String) {
+        guard canUseUserNotifications else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    // MARK: Peer Device Aliasing & Retired Device Cleanup
+
+    func beginEditingPeerAlias(deviceId: String, currentName: String) {
+        confirmingDeleteDeviceId = nil
+        editingAliasDeviceId = deviceId
+        aliasDraftText = currentName
+    }
+
+    func cancelEditingPeerAlias() {
+        editingAliasDeviceId = nil
+        aliasDraftText = ""
+    }
+
+    func savePeerAlias(deviceId: String, rawName: String) {
+        let trimmed = aliasDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = deviceAliases
+        if trimmed.isEmpty || trimmed == rawName {
+            next.removeValue(forKey: deviceId)
+        } else {
+            next[deviceId] = trimmed
+        }
+        deviceAliases = next
+        UserDefaults.standard.set(next, forKey: "deviceAliasesDict")
+        editingAliasDeviceId = nil
+        aliasDraftText = ""
+        rebuildMergedScanAndAggregate()
+
+        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gid = GistSyncService.normalizeGistId(gistId)
+        guard !tok.isEmpty, !gid.isEmpty else { return }
+        let cfg = DeviceDirectoryConfig(schemaVersion: 1, aliases: next)
+        Task {
+            try? await GistSyncService.patchDeviceDirectory(token: tok, gistId: gid, config: cfg)
+        }
+    }
+
+    func removePeerDevice(_ peerDeviceId: String) {
+        confirmingDeleteDeviceId = nil
+        cachedPeers.removeAll { $0.deviceId == peerDeviceId }
+        syncedPeerCount = cachedPeers.count
+        if deviceFilter == peerDeviceId {
+            deviceFilter = "all"
+        }
+        GistSyncService.saveCachedPeers(cachedPeers, excludingDeviceId: localDeviceId)
+        rebuildMergedScanAndAggregate()
+
+        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gid = GistSyncService.normalizeGistId(gistId)
+        guard !tok.isEmpty, !gid.isEmpty else { return }
+        gistStatusIsError = false
+        gistStatusText = "正在从同步账本移除该旧设备记录…"
+        Task {
+            do {
+                try await GistSyncService.deletePeerDeviceFromGist(token: tok, gistId: gid, peerDeviceId: peerDeviceId)
+                self.gistStatusIsError = false
+                self.gistStatusText = "已从多机账本移除该设备记录"
+            } catch {
+                self.gistStatusIsError = true
+                self.gistStatusText = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: App-level actions
+
+    private var hasVisiblePrimaryWindows: Bool {
+        (NSApp?.windows ?? []).contains { w in
+            guard w.isVisible else { return false }
+            let id = w.identifier?.rawValue ?? ""
+            return id.hasPrefix("dashboard") || id.hasPrefix("settings")
+        }
+    }
+
+    func applyActivationPolicy() {
+        switch dockMode {
+        case .always:
+            NSApp?.setActivationPolicy(.regular)
+        case .menuBarOnly:
+            NSApp?.setActivationPolicy(.accessory)
+        case .smart:
+            NSApp?.setActivationPolicy(hasVisiblePrimaryWindows ? .regular : .accessory)
+        }
+    }
+
+    func dismissMenuBarPopover() {
+        clearUnpinnedPopoverHover()
+        dismissPopoverAction?()
+        if let popWin = menuBarPopoverWindow, popWin.isVisible {
+            popWin.close()
+        }
+    }
+
+    func openDashboard() {
+        if dockMode == .smart || dockMode == .always {
+            NSApp?.setActivationPolicy(.regular)
+        }
+        openDashboardAction?()
+        dismissMenuBarPopover()
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in
+            if let popWin = self?.menuBarPopoverWindow, popWin.isVisible {
+                popWin.close()
+            }
+            for w in NSApp.windows where w.identifier?.rawValue.hasPrefix("dashboard") == true {
+                w.makeKeyAndOrderFront(nil)
+                w.orderFrontRegardless()
+            }
+        }
+    }
+
+    func openSettingsFrontmost() {
+        if dockMode == .smart || dockMode == .always {
+            NSApp?.setActivationPolicy(.regular)
+        }
+        openSettingsAction?()
+        dismissMenuBarPopover()
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in
+            if let popWin = self?.menuBarPopoverWindow, popWin.isVisible {
+                popWin.close()
+            }
+            for w in NSApp.windows where w.identifier?.rawValue.hasPrefix("settings") == true {
+                w.makeKeyAndOrderFront(nil)
+                w.orderFrontRegardless()
+            }
+        }
+    }
+
+    func toggleDashboardFromHotkey() {
+        if let win = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix("dashboard") == true }),
+           win.isVisible && NSApp.isActive && win.isKeyWindow {
+            win.close()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.applyActivationPolicy()
+            }
+        } else {
+            openDashboard()
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        let fm = FileManager.default
+        if enabled {
+            let exec = Bundle.main.executablePath ?? ProcessInfo.processInfo.arguments[0]
+            let plist: [String: Any] = [
+                "Label": Self.launchAgentLabel,
+                "ProgramArguments": [exec, "--background"],
+                "RunAtLoad": true,
+                "KeepAlive": false
+            ]
+            try? fm.createDirectory(at: Self.launchAgentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                try? data.write(to: Self.launchAgentURL)
+            }
+        } else {
+            try? fm.removeItem(at: Self.launchAgentURL)
+        }
+        launchAtLogin = fm.fileExists(atPath: Self.launchAgentURL.path)
+    }
+
+    func openPricingFile() {
+        let plugin = NSString(string: "~/.gemini/config/plugins/token-usage-monitor/pricing.json").expandingTildeInPath
+        if FileManager.default.fileExists(atPath: plugin) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: plugin))
+        } else if let b = Bundle.main.url(forResource: "pricing", withExtension: "json") {
+            NSWorkspace.shared.open(b)
+        }
+    }
+
+    func exportJSON() {
+        guard let snap = snapshot else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "token-usage-\(Formatters.dayFormatter.string(from: Date())).json"
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        func b(_ x: UsageBucket) -> [String: Any] {
+            ["calls": x.calls, "uncached_input": x.uncachedInput, "cache_read": x.cacheRead, "cache_write": x.cacheWrite,
+             "output": x.output, "reasoning": x.reasoning, "total_tokens": x.totalTokens,
+             "cache_hit_rate_pct": (x.cacheHitRate * 100).rounded() / 100, "est_cost_usd": (x.estCostUSD * 100).rounded() / 100]
+        }
+        let payload: [String: Any] = [
+            "timezone": "UTC+8",
+            "window": daysWindow.longLabel,
+            "provider": providerFilter.rawValue,
+            "device_filter": deviceFilter,
+            "summary": b(snap.summary),
+            "codex": b(snap.codexBucket),
+            "antigravity": b(snap.agyBucket),
+            "projects": snap.projects.map { ["project": $0.project, "path": $0.projectPath, "sessions": $0.sessionCount, "metrics": b($0.bucket)] },
+            "models": snap.models.map { ["provider": $0.provider, "model": $0.model, "metrics": b($0.bucket)] }
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: url)
+        }
+    }
+}

@@ -1,0 +1,155 @@
+import SwiftUI
+import AppKit
+
+/// Renders views offscreen to PNG so the UI can be reviewed without screen-recording permission.
+@MainActor
+enum SnapshotRenderer {
+    static func render<V: View>(_ view: V, width: CGFloat, height: CGFloat?, dark: Bool, path: String) {
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        NSApplication.shared.appearance = appearance
+
+        let root = view
+            .environment(\.colorScheme, dark ? .dark : .light)
+            .environment(\.locale, Locale(identifier: "zh_CN"))
+            .frame(width: width, height: height)
+            .background(Color(nsColor: .windowBackgroundColor))
+
+        let host = NSHostingView(rootView: root)
+        host.appearance = appearance
+        let size = height == nil ? host.fittingSize : NSSize(width: width, height: height!)
+        host.frame = NSRect(origin: .zero, size: size)
+
+        let win = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: size.width, height: size.height),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = appearance
+        win.contentView = host
+        win.orderFrontRegardless()
+        RunLoop.main.run(until: Date().addingTimeInterval(1.2))
+        host.layoutSubtreeIfNeeded()
+
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        win.orderOut(nil)
+        print("wrote \(path) \(Int(size.width))x\(Int(size.height))")
+    }
+
+    static func run(outDir: String) {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        let store = UsageStore(autoStart: false)
+        store.loadSynchronously()
+
+        for dark in [false, true] {
+            let tag = dark ? "dark" : "light"
+            render(PopoverView(store: store), width: 340, height: nil, dark: dark, path: "\(outDir)/popover-\(tag).png")
+            store.page = .overview
+            render(OverviewContent(store: store).padding(24), width: 1010, height: nil, dark: dark, path: "\(outDir)/overview-\(tag).png")
+        }
+
+        // Render Today (`今日`) 24-hour intraday Overview with Peak Hour Pinned (verifies non-overlapping side tooltip & pinned header button!)
+        store.daysWindow = .d1
+        store.reaggregateSynchronously()
+        if let peakH = store.snapshot?.hourly.max(by: { $0.total < $1.total }), peakH.total > 0 {
+            store.pinnedHour = peakH.hour
+            store.latchedHour = peakH.hour
+        }
+        render(OverviewContent(store: store).padding(24), width: 1010, height: nil, dark: true, path: "\(outDir)/overview-today-dark.png")
+        store.clearAllChartSelections()
+        store.daysWindow = .d30
+        store.providerFilter = .antigravity
+        store.reaggregateSynchronously()
+        render(OverviewContent(store: store).padding(24), width: 1010, height: nil, dark: true, path: "\(outDir)/overview-google-dark.png")
+        store.providerFilter = .all
+        store.reaggregateSynchronously()
+
+        render(DashboardView(store: store), width: 1220, height: 820, dark: true, path: "\(outDir)/window-dark.png")
+        render(ProjectsPage(store: store), width: 1010, height: 620, dark: false, path: "\(outDir)/projects-light.png")
+        render(SessionsPage(store: store), width: 1010, height: 620, dark: true, path: "\(outDir)/sessions-dark.png")
+
+        // Render Session Context-Bloat Inspector Drawer open on a rich local multi-step session
+        if let richSession = store.snapshot?.sessions.filter({ $0.isLocalDevice && $0.calls >= 15 }).max(by: { $0.peakContextTokens < $1.peakContextTokens })
+            ?? store.snapshot?.sessions.filter({ $0.calls >= 15 }).max(by: { $0.peakContextTokens < $1.peakContextTokens })
+            ?? store.snapshot?.sessions.first {
+            store.projectFilter = richSession.project
+            store.hideAutomatedSessions = true
+            store.reaggregateSynchronously()
+            store.selectedSessionId = richSession.id
+            render(SessionsPage(store: store), width: 1180, height: 640, dark: true, path: "\(outDir)/sessions-inspector-dark.png")
+            store.selectedSessionId = nil
+            store.projectFilter = nil
+            store.hideAutomatedSessions = false
+            store.reaggregateSynchronously()
+        }
+
+        render(ModelsPage(store: store), width: 1010, height: 360, dark: false, path: "\(outDir)/models-light.png")
+        render(SettingsView(store: store), width: 520, height: nil, dark: false, path: "\(outDir)/settings-light.png")
+        render(SettingsView(store: store), width: 520, height: nil, dark: true, path: "\(outDir)/settings-dark.png")
+
+        // Also render an in-memory multi-device preview (never persisted to disk) to verify sidebar device filter & 3-segment quota ring
+        let nowEp = Date().timeIntervalSince1970
+        let hourEp = Int64(floor(nowEp / 3600.0)) * 3600 - 7200
+        let mockSessions: [SyncedSessionSummary] = (0..<12).map { idx -> SyncedSessionSummary in
+            let isCx = idx < 8
+            let isPartner = idx >= 10
+            let mockModel: String = {
+                if isCx { return "gpt-6.3-astra" }
+                return isPartner ? "claude-sonnet-5-5" : "gemini-4-carbon-high"
+            }()
+            let bucket = SyncedHourBucket(
+                hourEpoch: hourEp - Int64((idx % 3) * 3600),
+                model: mockModel,
+                calls: isCx ? 25 : 8,
+                uncachedInput: isCx ? 180_000 : 35_000,
+                cacheRead: isCx ? 13_800_000 : 1_200_000,
+                cacheWrite: 0,
+                output: isCx ? 42_000 : 18_000,
+                reasoning: isCx ? 8_000 : 0
+            )
+            return SyncedSessionSummary(
+                provider: isCx ? "codex" : "antigravity",
+                sourceTag: isCx ? "codex" : "agy-desktop",
+                sessionId: "peer-mock-\(idx)",
+                title: "Remote Session Demo #\(idx + 1)",
+                project: "demo-workspace",
+                projectPath: "~/Projects/demo-workspace",
+                gitBranch: "main",
+                isSubagent: false,
+                peakContextTokens: 210_000,
+                contextWindow: isCx ? 272_000 : 1_000_000,
+                updatedAtEpoch: nowEp - Double(idx * 1200),
+                hourlyBuckets: [bucket]
+            )
+        }
+        let mockPeer = DeviceSyncSnapshot(
+            schemaVersion: 1,
+            deviceId: "office01",
+            deviceName: "Work-Mac-Studio",
+            platform: "macOS",
+            exportedAtEpoch: nowEp,
+            rateLimit: nil,
+            sessions: mockSessions
+        )
+        let multiStore = UsageStore(autoStart: false)
+        multiStore.deviceAliases = ["office01": "工位 Mac"]
+        multiStore.loadSynchronously(simulatedPeers: [mockPeer])
+        render(SettingsView(store: multiStore, previewConnected: true), width: 520, height: nil, dark: true, path: "\(outDir)/settings-connected-dark.png")
+        render(DashboardView(store: multiStore), width: 1220, height: 820, dark: true, path: "\(outDir)/window-multidevice-dark.png")
+
+        // Preview in-app one-click self-update banner in menu bar popover
+        multiStore.availableUpdate = ReleaseManifest(
+            schemaVersion: 1,
+            version: "1.5.0",
+            build: 6,
+            releaseGistId: "preview",
+            sha256: "preview",
+            zipSizeBytes: 3_180_000,
+            chunkCount: 4,
+            publishedAtEpoch: nowEp,
+            publishedBy: "MacBook Pro",
+            notes: "新增更新提示条 · 点右侧按钮自动校验 SHA-256 并热替换重启"
+        )
+        render(PopoverView(store: multiStore), width: 340, height: nil, dark: true, path: "\(outDir)/popover-update-dark.png")
+        exit(0)
+    }
+}
