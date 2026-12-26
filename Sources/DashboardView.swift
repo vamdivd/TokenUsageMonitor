@@ -8,8 +8,10 @@ extension ProjectRow { var providerKey: String { providers.joined(separator: ","
 struct DashboardView: View {
     @ObservedObject var store: UsageStore
 
+    @ViewState private var visibility = NavigationSplitViewVisibility.all
+
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $visibility) {
             SidebarView(store: store)
                 .navigationSplitViewColumnWidth(min: 214, ideal: 230, max: 274)
         } detail: {
@@ -21,13 +23,15 @@ struct DashboardView: View {
         .modifier(DashboardSearch(store: store))
         .toolbar {
             if store.page != .quotaHistory {
-                ToolbarItem(placement: .primaryAction) {
-                    Picker("来源", selection: $store.providerFilter) {
-                        ForEach(ProviderFilter.allCases) { Text($0.label).tag($0) }
+                if visibility == .detailOnly || store.providerFilter != .all {
+                    ToolbarItem(placement: .primaryAction) {
+                        Picker("来源", selection: $store.providerFilter) {
+                            ForEach(ProviderFilter.allCases) { Text($0.label).tag($0) }
+                        }
+                        .pickerStyle(.menu)
+                        .fixedSize()
+                        .help("筛选来源")
                     }
-                    .pickerStyle(.menu)
-                    .fixedSize()
-                    .help("筛选来源")
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Picker("时间范围", selection: $store.daysWindow) {
@@ -39,12 +43,12 @@ struct DashboardView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    store.refresh(force: false)
-                    if store.gistSyncEnabled { store.syncGistNow(silent: true) }
+                    store.refreshAndSync()
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }
-                .help("重新读取本地日志并同步 Gist (⌘R)")
+                .disabled(store.isRefreshing || store.isSyncingGist)
+                .help("刷新用量并同步已连接设备 (⌘R)")
             }
         }
         .environment(\.locale, Locale(identifier: "zh_CN"))
@@ -94,262 +98,193 @@ struct DetailRouter: View {
 
 struct SidebarView: View {
     @ObservedObject var store: UsageStore
+    @Environment(\.colorScheme) private var scheme
+    private var ink: Color { scheme == .dark ? Color(white: 0.94) : Color(white: 0.12) }
+    private var muted: Color { scheme == .dark ? Color(white: 0.72) : Color(white: 0.38) }
 
     var body: some View {
         let cxCount = store.snapshot?.codexSessionCount ?? 0
         let agCount = store.snapshot?.agySessionCount ?? 0
         let devices = store.snapshot?.devices ?? []
 
-        List(selection: $store.page) {
-            Section {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
                 ForEach(SidebarPage.allCases) { p in
-                    Label(p.title, systemImage: p.symbol).tag(p)
+                    let selected = (store.page ?? .overview) == p
+                    Button {
+                        store.page = p
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: p.symbol)
+                                .symbolVariant(selected ? .fill : .none)
+                                .font(.system(size: 15, weight: .medium))
+                                .frame(width: 20)
+                                .foregroundStyle(Color.accentColor)
+                            Text(p.title).font(.system(size: 13.5, weight: selected ? .semibold : .regular))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 11)
+                        .frame(height: 34)
+                    }
+                    .buttonStyle(NavigationRowStyle(selected: selected))
                 }
+                filters(devices: devices, cxCount: cxCount, agCount: agCount)
             }
-            if store.page != .quotaHistory {
-                Section("数据源筛选") {
-                    sourceFilterRow(filter: .all, name: "全部来源", subName: nil, dotColor: nil, count: cxCount + agCount)
-                    sourceFilterRow(filter: .codex, name: "OpenAI", subName: "Codex", dotColor: Palette.codex, count: cxCount)
-                    sourceFilterRow(filter: .antigravity, name: "Google", subName: "Antigravity", dotColor: Palette.agy, count: agCount)
-                }
-                if devices.count > 1 || store.deviceFilter != "all" {
-                    Section("设备筛选") {
-                        let totalDevSessions = devices.reduce(0) { $0 + $1.sessionCount }
+            .padding(12)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { sidebarFooter }
+        .foregroundStyle(ink, muted)
+        .background(scheme == .dark ? Color(white: 0.13).opacity(0.65) : Color(white: 0.96).opacity(0.54))
+    }
+
+    private func groupTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(muted)
+            .padding(.top, 19).padding(.bottom, 4).padding(.leading, 11)
+    }
+
+    @ViewBuilder
+    private func filters(devices: [DeviceSummaryItem], cxCount: Int, agCount: Int) -> some View {
+        if store.page != .quotaHistory {
+            groupTitle("来源")
+            Group {
+                sourceFilterRow(filter: .all, name: "全部来源", subName: nil, dotColor: nil, count: cxCount + agCount)
+                sourceFilterRow(filter: .codex, name: "Codex", subName: "OpenAI", dotColor: Palette.codex, count: cxCount)
+                sourceFilterRow(filter: .antigravity, name: "Antigravity", subName: "Google", dotColor: Palette.agy, count: agCount)
+            }
+            if devices.count > 1 || store.deviceFilter != "all" {
+                groupTitle("设备")
+                Group {
+                    let totalDevSessions = devices.reduce(0) { $0 + $1.sessionCount }
+                    deviceFilterRow(
+                        id: "all",
+                        name: "全部设备",
+                        symbol: "rectangle.stack",
+                        freshnessColor: nil,
+                        helpText: "汇总全部已连接设备",
+                        count: totalDevSessions
+                    )
+                    ForEach(devices) { dev in
+                        let isLinux = dev.platform.lowercased().contains("linux")
+                        let sym = isLinux ? "terminal" : (dev.isLocal ? "laptopcomputer" : "desktopcomputer")
+                        let freshColor: Color? = {
+                            if dev.isLocal { return nil }
+                            if dev.isStale() { return Color(nsColor: .systemOrange) }
+                            return Date().timeIntervalSince(dev.lastSyncedAt) < 7200
+                                ? Color(nsColor: .systemGreen)
+                                : Color.secondary.opacity(0.5)
+                        }()
+                        let tip = dev.isLocal
+                            ? "\(dev.deviceName) · 本机实时读取"
+                            : "\(dev.deviceName) (\(dev.platform)) · 上次同步 \(Formatters.relative(dev.lastSyncedAt))"
                         deviceFilterRow(
-                            id: "all",
-                            name: "全部设备",
-                            symbol: "rectangle.stack",
-                            freshnessColor: nil,
-                            helpText: "汇总全部已连接设备",
-                            count: totalDevSessions
+                            id: dev.deviceId,
+                            name: dev.deviceName,
+                            symbol: sym,
+                            freshnessColor: freshColor,
+                            helpText: tip,
+                            count: dev.sessionCount
                         )
-                        ForEach(devices) { dev in
-                            let isLinux = dev.platform.lowercased().contains("linux")
-                            let sym = isLinux ? "terminal" : (dev.isLocal ? "laptopcomputer" : "desktopcomputer")
-                            let freshColor: Color? = {
-                                if dev.isLocal { return nil }
-                                if dev.isStale() { return Color(nsColor: .systemOrange) }
-                                return Date().timeIntervalSince(dev.lastSyncedAt) < 7200
-                                    ? Color(nsColor: .systemGreen)
-                                    : Color.secondary.opacity(0.5)
-                            }()
-                            let tip = dev.isLocal
-                                ? "\(dev.deviceName) · 本机实时读取"
-                                : "\(dev.deviceName) (\(dev.platform)) · 上次同步 \(Formatters.relative(dev.lastSyncedAt))"
-                            deviceFilterRow(
-                                id: dev.deviceId,
-                                name: dev.deviceName,
-                                symbol: sym,
-                                freshnessColor: freshColor,
-                                helpText: tip,
-                                count: dev.sessionCount
-                            )
-                        }
                     }
                 }
             }
         }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            let cRL = store.overview?.rateLimit
-            let gRL = store.overview?.agyRateLimit
-            let pRL = store.overview?.agyPartnerRateLimit
-            let hasOpenAI = cRL?.primary != nil
-            let hasGoogle = gRL?.primary != nil || pRL?.primary != nil
-            VStack(alignment: .leading, spacing: 8) {
-                if let upd = store.availableUpdate {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Button {
-                            store.installAvailableUpdate()
-                        } label: {
-                            HStack(spacing: 6) {
-                                if store.isUpdatingApp {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .frame(width: 12, height: 12)
-                                } else {
-                                    Image(systemName: store.updateStatusIsError ? "exclamationmark.triangle.fill" : "arrow.down.circle.fill")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(store.updateStatusIsError ? Color(nsColor: .systemRed) : Palette.codex)
-                                }
-                                Text(store.isUpdatingApp
-                                     ? "正在升级 v\(upd.version)…"
-                                     : (store.updateStatusIsError ? "升级失败 · 点击重试" : "新版本 v\(upd.version) · 一键升级"))
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .lineLimit(1)
-                                Spacer(minLength: 2)
+    }
+
+    private var sidebarFooter: some View {
+        let groups = store.quotaGroups
+        return VStack(alignment: .leading, spacing: 8) {
+            if let upd = store.availableUpdate {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        store.installAvailableUpdate()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if store.isUpdatingApp {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .frame(width: 12, height: 12)
+                            } else {
+                                Image(systemName: store.updateStatusIsError ? "exclamationmark.triangle.fill" : "arrow.down.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(store.updateStatusIsError ? Color(nsColor: .systemRed) : Palette.codex)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
+                            Text(store.isUpdatingApp
+                                 ? "正在升级 v\(upd.version)…"
+                                 : (store.updateStatusIsError ? "升级失败 · 点击重试" : "新版本 v\(upd.version) · 一键升级"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(store.isUpdatingApp)
-
-                        if (store.isUpdatingApp || store.updateStatusIsError) && !store.updateStatusText.isEmpty {
-                            Text(store.updateStatusText)
-                                .font(.system(size: 10))
-                                .foregroundStyle(store.updateStatusIsError ? Color(nsColor: .systemRed) : .secondary)
-                                .lineLimit(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(store.updateStatusIsError ? Color(nsColor: .systemRed).opacity(0.09) : Palette.codex.opacity(0.12))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(store.updateStatusIsError ? Color(nsColor: .systemRed).opacity(0.30) : Palette.codex.opacity(0.25))
-                    )
-                }
+                    .buttonStyle(.plain)
+                    .disabled(store.isUpdatingApp)
 
-                if hasOpenAI || hasGoogle {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if let rl = cRL, let w = rl.primary {
-                            sidebarOpenAISection(rl: rl, window: w, qe: store.overview?.quotaEstimate)
-                        }
-                        if hasOpenAI && hasGoogle {
-                            Divider().opacity(0.5)
-                        }
-                        if hasGoogle {
-                            sidebarGoogleSection(
-                                geminiRL: gRL,
-                                gemini5hQE: store.overview?.agyQuotaEstimate,
-                                geminiWeekQE: store.overview?.agyWeeklyQuotaEstimate,
-                                partnerRL: pRL,
-                                partner5hQE: store.overview?.agyPartnerQuotaEstimate,
-                                partnerWeekQE: store.overview?.agyPartnerWeeklyEstimate
-                            )
-                        }
-                    }
-                    .padding(11)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
-                }
-            }
-            .padding(10)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func sidebarOpenAISection(
-        rl: RateLimitSnapshot,
-        window w: RateLimitWindowInfo,
-        qe: QuotaTokenEstimate?
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Dot(color: Palette.codex, size: 6.5)
-                Text("OpenAI")
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text("Codex")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                Text(w.compactCountdownText())
-                    .font(.system(size: 9.5))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            sidebarNestedPool(accentColor: Palette.codex) {
-                sidebarMicroWindowBar(window: w, qe: qe, baseColor: Palette.codex)
-                if let sw = rl.secondary {
-                    sidebarMicroWindowBar(window: sw, qe: nil, baseColor: Palette.codex)
-                }
-            }
-        }
-    }
-
-    private func sidebarGoogleSection(
-        geminiRL: RateLimitSnapshot?,
-        gemini5hQE: QuotaTokenEstimate?,
-        geminiWeekQE: QuotaTokenEstimate?,
-        partnerRL: RateLimitSnapshot?,
-        partner5hQE: QuotaTokenEstimate?,
-        partnerWeekQE: QuotaTokenEstimate?
-    ) -> some View {
-        let plan = (geminiRL?.planType ?? partnerRL?.planType ?? "Pro").uppercased()
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
-                Dot(color: Palette.agy, size: 6.5)
-                Text("Google")
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text("Antigravity")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                Text(plan)
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 0.5)
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15)))
-            }
-
-            if let gRL = geminiRL, gRL.primary != nil {
-                sidebarNestedPool(accentColor: Palette.agy) {
-                    sidebarPoolSubheader(
-                        title: "Gemini",
-                        resetHint: gRL.primary?.compactCountdownText() ?? gRL.secondary?.compactCountdownText() ?? ""
-                    )
-                    if let pw = gRL.primary {
-                        sidebarMicroWindowBar(window: pw, qe: gemini5hQE, baseColor: Palette.agy)
-                    }
-                    if let sw = gRL.secondary {
-                        sidebarMicroWindowBar(window: sw, qe: geminiWeekQE, baseColor: Palette.agy)
+                    if (store.isUpdatingApp || store.updateStatusIsError) && !store.updateStatusText.isEmpty {
+                        Text(store.updateStatusText)
+                            .font(.system(size: 10))
+                            .foregroundStyle(store.updateStatusIsError ? Color(nsColor: .systemRed) : .secondary)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(store.updateStatusIsError ? Color(nsColor: .systemRed).opacity(0.09) : Palette.codex.opacity(0.12))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(store.updateStatusIsError ? Color(nsColor: .systemRed).opacity(0.30) : Palette.codex.opacity(0.25))
+                )
             }
 
-            if let pRL = partnerRL, pRL.primary != nil {
-                let pPeak = pRL.peakEffectiveUsedPercent()
-                sidebarNestedPool(accentColor: Palette.quota(pPeak, base: Palette.partner)) {
-                    sidebarPoolSubheader(
-                        title: "Claude & GPT",
-                        resetHint: pRL.primary?.compactCountdownText() ?? pRL.secondary?.compactCountdownText() ?? ""
-                    )
-                    if let pw = pRL.primary {
-                        sidebarMicroWindowBar(window: pw, qe: partner5hQE, baseColor: Palette.partner)
-                    }
-                    if let sw = pRL.secondary {
-                        sidebarMicroWindowBar(window: sw, qe: partnerWeekQE, baseColor: Palette.partner)
+            if !groups.isEmpty {
+                VStack(alignment: .leading, spacing: 11) {
+                    ForEach(groups) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Dot(color: group.pool.tint, size: 7)
+                                Text(group.pool.name).font(.callout.weight(.semibold))
+                                Spacer()
+                                Text(group.rate.planType.uppercased()).font(.caption).foregroundStyle(muted)
+                            }
+                            ForEach(group.windows) { item in
+                                Button {
+                                    store.showQuota(group.pool, window: item.value)
+                                } label: {
+                                    sidebarMicroWindowBar(window: item.value, qe: item.estimate, baseColor: group.pool.tint)
+                                        .frame(height: 18)
+                                }
+                                .buttonStyle(NavigationRowStyle())
+                                .accessibilityLabel("\(group.pool.name)，\(item.value.limitTitle)，已用 \(Formatters.percent(item.value.effectiveUsedPercent()))")
+                                .help("\(item.value.shortCountdownText()) · 查看额度历史")
+                            }
+                        }
                     }
                 }
+                .padding(12)
+                .background(ink.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
+            Rectangle().fill(ink.opacity(0.14)).frame(height: 0.5)
+            Button {
+                store.openSettingsFrontmost()
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "gearshape")
+                    Text("设置")
+                    Spacer()
+                    Text("⌘,").font(.callout).foregroundStyle(muted)
+                }
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+            }
+            .buttonStyle(NavigationRowStyle())
         }
-    }
-
-    private func sidebarNestedPool<Content: View>(
-        accentColor: Color,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            content()
-        }
-        .padding(.leading, 10)
-        .overlay(alignment: .leading) {
-            Capsule()
-                .fill(accentColor.opacity(0.6))
-                .frame(width: 2)
-                .padding(.vertical, 1)
-        }
-        .padding(.leading, 3)
-    }
-
-    private func sidebarPoolSubheader(title: String, resetHint: String) -> some View {
-        HStack(spacing: 4) {
-            Text(title)
-                .font(.system(size: 10.5, weight: .medium))
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Text(resetHint)
-                .font(.system(size: 9.5))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-        }
+        .padding(12)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func sidebarMicroWindowBar(
@@ -362,11 +297,11 @@ struct SidebarView: View {
         return HStack(spacing: 6) {
             Text(w.shortWindowLabel)
                 .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(muted)
                 .frame(width: 18, alignment: .leading)
             SplitQuotaBar(
                 totalPercent: pct,
-                localPercent: qe?.localUsedPercent,
+                localPercent: qe?.tokensPerPercent == nil ? nil : qe?.localUsedPercent,
                 syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0,
                 color: tint,
                 height: 4
@@ -374,8 +309,8 @@ struct SidebarView: View {
             Text(Formatters.percent(pct, digits: 0))
                 .font(.system(size: 10.5, weight: .semibold))
                 .monospacedDigit()
-                .foregroundStyle(tint)
-                .frame(width: 28, alignment: .trailing)
+                .foregroundStyle(ink)
+                .frame(width: 34, alignment: .trailing)
         }
     }
 
@@ -398,7 +333,7 @@ struct SidebarView: View {
             HStack(spacing: 7) {
                 Image(systemName: symbol)
                     .font(.system(size: 11))
-                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .foregroundStyle(isSelected ? ink : muted)
                     .frame(width: 12)
                 Text(name)
                     .fontWeight(isSelected ? .semibold : .regular)
@@ -409,20 +344,14 @@ struct SidebarView: View {
                 Spacer(minLength: 4)
                 Text("\(count)")
                     .monospacedDigit()
-                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .foregroundStyle(isSelected ? ink : muted)
             }
             .font(.system(size: 12))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .contentShape(Rectangle())
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isSelected ? Color.primary.opacity(0.10) : Color.clear)
-            )
+            .padding(.horizontal, 11)
+            .frame(height: 30)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NavigationRowStyle(selected: isSelected))
         .help(helpText)
-        .listRowInsets(EdgeInsets(top: 1, leading: 4, bottom: 1, trailing: 4))
     }
 
     private func sourceFilterRow(filter: ProviderFilter, name: String, subName: String?, dotColor: Color?, count: Int) -> some View {
@@ -440,7 +369,7 @@ struct SidebarView: View {
                 } else {
                     Image(systemName: "line.3.horizontal.decrease.circle")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(muted)
                         .frame(width: 8)
                 }
                 Text(name)
@@ -449,25 +378,19 @@ struct SidebarView: View {
                 if let subName {
                     Text(subName)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(muted)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 Text("\(count)")
                     .monospacedDigit()
-                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .foregroundStyle(isSelected ? ink : muted)
             }
             .font(.system(size: 12))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .contentShape(Rectangle())
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isSelected ? Color.primary.opacity(0.10) : Color.clear)
-            )
+            .padding(.horizontal, 11)
+            .frame(height: 30)
         }
-        .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 1, leading: 4, bottom: 1, trailing: 4))
+        .buttonStyle(NavigationRowStyle(selected: isSelected))
     }
 }
 
@@ -478,8 +401,9 @@ struct OverviewPage: View {
     var body: some View {
         ScrollView {
             OverviewContent(store: store)
-                .padding(24)
+                .padding(22)
         }
+        .background(Palette.canvas)
     }
 }
 
@@ -490,96 +414,87 @@ struct OverviewContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            metrics
-            dailyCard
-            HStack(alignment: .top, spacing: 16) {
-                openAIQuotaCard
-                    .frame(width: 318)
-                googleQuotaCard
-            }
-            .frame(height: 232)
-            HStack(alignment: .top, spacing: 16) {
-                sourceCard
-                if store.daysWindow == .d1 {
-                    todayModelsCard
-                } else {
-                    hourlyCard
+            if let snapshot = store.snapshot, snapshot.matchedSessions == 0 {
+                emptyOverview
+                CurrentQuotas(store: store)
+            } else {
+                VStack(alignment: .leading, spacing: 17) {
+                    metrics
+                    Divider()
+                    dailyCard
                 }
+                .card(padding: 20)
+                CurrentQuotas(store: store)
+                HStack(alignment: .top, spacing: 16) {
+                    sourceCard
+                    if store.daysWindow == .d1 {
+                        todayModelsCard
+                    } else {
+                        hourlyCard
+                    }
+                }
+                .frame(height: 204)
+                projectsCard
             }
-            .frame(height: 208)
-            projectsCard
         }
         .redacted(reason: store.snapshot == nil ? .placeholder : [])
     }
 
+    private var emptyOverview: some View {
+        let filtered = !store.search.isEmpty || store.providerFilter != .all || store.deviceFilter != "all" ||
+            store.projectFilter != nil || store.dayFilter != nil || store.hourFilter != nil || store.modelFilter != nil
+        return ContentUnavailableView {
+            Label(filtered ? "没有匹配的会话" : "这段时间还没有用量", systemImage: filtered ? "magnifyingglass" : "chart.bar")
+        } description: {
+            Text(filtered ? "试试其他关键词，或清除筛选来查看全部来源。" : "可以切换时间范围，或在使用 Codex、Antigravity 后按 ⌘R 刷新。")
+        } actions: {
+            if filtered {
+                Button("清除筛选") {
+                    store.clearSessionDrillFilters()
+                    store.search = ""
+                    store.providerFilter = .all
+                    store.deviceFilter = "all"
+                }
+            }
+        }
+        .frame(minHeight: 210)
+        .card()
+    }
+
     // MARK: Metrics
 
-    @ViewBuilder
     private var metrics: some View {
         let s = snap.summary
-        if store.daysWindow == .d1 {
-            let peak = snap.hourly.max(by: { $0.total < $1.total })
-            let hasPeak = (peak?.total ?? 0) > 0
-            let avg7d = snap.last7Days.totalTokens / 7
-            HStack(spacing: 16) {
-                MetricTile(
-                    title: "今日用量",
-                    value: Formatters.tokens(s.totalTokens),
-                    caption: "\(Formatters.integer(s.calls)) 次调用 · \(snap.matchedSessions) 个活跃会话"
-                )
-                if hasPeak, let pk = peak {
-                    Button {
-                        store.drillDownToTodayHour(pk.hour)
-                    } label: {
-                        MetricTile(
-                            title: "今日高峰时段",
-                            value: pk.rangeLabel,
-                            caption: "峰值 \(Formatters.tokens(pk.total)) · 点击看会话"
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .help("点击查看 \(pk.rangeLabel) 的活跃会话明细")
-                } else {
-                    MetricTile(
-                        title: "今日高峰时段",
-                        value: "—",
-                        caption: "近 7 天日均 \(Formatters.tokens(avg7d))"
-                    )
+        let today = store.daysWindow == .d1
+        let peak = snap.hourly.max(by: { $0.total < $1.total })
+        return HStack(spacing: 18) {
+            UsageMetric(title: store.daysWindow.longLabel + "用量", symbol: "chart.bar.fill", color: Palette.codex,
+                        value: Formatters.tokens(s.totalTokens),
+                        caption: "\(Formatters.integer(s.calls)) 次调用 · \(Formatters.integer(snap.matchedSessions)) 个会话",
+                        isPrimary: true)
+                .frame(minWidth: 186)
+                .help("\(Formatters.integer(Int(s.totalTokens))) Token")
+            Divider().frame(height: 58)
+            if today, let peak, peak.total > 0 {
+                Button {
+                    store.drillDownToTodayHour(peak.hour)
+                } label: {
+                    UsageMetric(title: "高峰时段", symbol: "clock.fill", color: .orange, value: peak.rangeLabel,
+                                caption: "峰值 \(Formatters.tokens(peak.total))")
                 }
-                MetricTile(
-                    title: "缓存命中率",
-                    value: Formatters.percent(s.cacheHitRate),
-                    caption: "今日省 \(Formatters.usd(s.cacheSavingsUSD))"
-                )
-                MetricTile(
-                    title: "今日等效成本",
-                    value: Formatters.usd(s.estCostUSD),
-                    caption: "近 7 天累计 \(Formatters.usd(snap.last7Days.estCostUSD))"
-                )
+                .buttonStyle(.plain)
+                .help("查看这个时段的会话")
+            } else {
+                UsageMetric(title: today ? "近 7 天日均" : "今日用量", symbol: "sun.max.fill", color: .orange,
+                            value: Formatters.tokens(today ? snap.last7Days.totalTokens / 7 : snap.today.totalTokens),
+                            caption: "近 7 天 \(Formatters.tokens(snap.last7Days.totalTokens))")
             }
-        } else {
-            HStack(spacing: 16) {
-                MetricTile(
-                    title: "总用量",
-                    value: Formatters.tokens(s.totalTokens),
-                    caption: "\(Formatters.integer(s.calls)) 次调用 · \(snap.matchedSessions) 个会话"
-                )
-                MetricTile(
-                    title: "今日",
-                    value: Formatters.tokens(snap.today.totalTokens),
-                    caption: "近 7 天 \(Formatters.tokens(snap.last7Days.totalTokens))"
-                )
-                MetricTile(
-                    title: "缓存命中率",
-                    value: Formatters.percent(s.cacheHitRate),
-                    caption: "约节省 \(Formatters.usd(s.cacheSavingsUSD))"
-                )
-                MetricTile(
-                    title: "等效 API 成本",
-                    value: Formatters.usd(s.estCostUSD),
-                    caption: "按参考单价估算"
-                )
-            }
+            UsageMetric(title: "缓存命中率", symbol: "bolt.fill", color: .green,
+                        value: Formatters.percent(s.cacheHitRate),
+                        caption: "约节省 \(Formatters.usd(s.cacheSavingsUSD))")
+            UsageMetric(title: "等效 API 成本", symbol: "dollarsign.circle.fill", color: Palette.partner,
+                        value: Formatters.usd(s.estCostUSD),
+                        caption: today ? "近 7 天 \(Formatters.usd(snap.last7Days.estCostUSD))" : "按参考单价估算")
         }
     }
 
@@ -727,14 +642,8 @@ struct OverviewContent: View {
     private var dailyCard: some View {
         let isTodayMode = (store.daysWindow == .d1)
         let cfg = chartScaleConfig
-        let firstDay = snap.dailySeries.first.map { Formatters.monthDay.string(from: $0.date) } ?? "-"
-        let curHour = Formatters.calendarUTC8.component(.hour, from: snap.generatedAt)
-        let subtitleStr = isTodayMode
-            ? "\(Formatters.monthDay.string(from: snap.generatedAt)) 00:00–24:00 按小时拆解 · 单击柱子锁定 / 再点直达会话 · 当前 \(String(format: "%02d", curHour)) 时"
-            : "自 \(firstDay) 起 · 单击柱子锁定 / 再点直达会话 · UTC+8"
-
         return VStack(alignment: .leading, spacing: 14) {
-            CardHeader(title: isTodayMode ? "今日分时用量" : "每日用量", subtitle: subtitleStr) {
+            CardHeader(title: isTodayMode ? "分时用量" : "每日用量") {
                 HStack(spacing: 12) {
                     if isTodayMode, let hb = headerHourBin, (store.pinnedHour != nil || hb.total > 0) {
                         let isPinned = (store.pinnedHour == hb.hour)
@@ -810,7 +719,7 @@ struct OverviewContent: View {
                         }
                     }
 
-                    Picker("", selection: $store.chartMode) {
+                    Picker("图表分组", selection: $store.chartMode) {
                         ForEach(ChartStackMode.allCases) { Text($0.label).tag($0) }
                     }
                     .pickerStyle(.segmented)
@@ -831,6 +740,8 @@ struct OverviewContent: View {
                             width: .ratio(0.64)
                         )
                         .foregroundStyle(by: .value("系列", hs.series))
+                        .accessibilityLabel("\(hs.hour) 时，\(hs.series)")
+                        .accessibilityValue("\(Int(hs.value)) Token")
                         .opacity((store.pinnedHour != nil && !isHighlighted) ? 0.52 : 1.0)
                         .cornerRadius(2.5)
                     }
@@ -927,7 +838,7 @@ struct OverviewContent: View {
                         }
                     }
                 }
-                .frame(height: 240)
+                .frame(height: 186)
             } else {
                 let barW = adaptiveDailyBarWidth
                 let activeDayTip = tooltipDayPoint
@@ -941,6 +852,8 @@ struct OverviewContent: View {
                             width: barW
                         )
                         .foregroundStyle(by: .value("系列", s.series))
+                        .accessibilityLabel("\(Formatters.monthDay.string(from: s.date))，\(s.series)")
+                        .accessibilityValue("\(Int(s.value)) Token")
                         .opacity((store.pinnedDay != nil && !isSelectedOrHovered) ? 0.52 : 1.0)
                         .cornerRadius(2.5)
                     }
@@ -1042,7 +955,7 @@ struct OverviewContent: View {
                         }
                     }
                 }
-                .frame(height: 240)
+                .frame(height: 186)
             }
         }
         .onHover { inside in
@@ -1050,296 +963,7 @@ struct OverviewContent: View {
                 store.clearUnpinnedChartHover()
             }
         }
-        .card(padding: 18)
-    }
-
-    // MARK: Small cards
-
-    private func companyCardHeader(company: String, product: String, dotColor: Color, badgeText: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Dot(color: dotColor, size: 8)
-                .alignmentGuide(.firstTextBaseline) { d in d[.bottom] - 1 }
-            Text(company)
-                .font(.cardTitle)
-            Text(product)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            Text(badgeText)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var openAIQuotaCard: some View {
-        let rl = snap.rateLimit
-        let qe = snap.quotaEstimate
-        return VStack(alignment: .leading, spacing: 15) {
-            if let rl, let w = rl.primary {
-                let pct = w.effectiveUsedPercent()
-                let tint = Palette.quota(pct, base: Palette.codex)
-
-                companyCardHeader(
-                    company: "OpenAI",
-                    product: "Codex",
-                    dotColor: Palette.codex,
-                    badgeText: "\(rl.planType.uppercased()) · 多机共享"
-                )
-
-                HStack(spacing: 15) {
-                    QuotaRing(
-                        percent: pct,
-                        localPercent: qe?.tokensPerPercent == nil ? nil : qe?.localUsedPercent,
-                        syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0,
-                        baseColor: Palette.codex,
-                        lineWidth: 8
-                    )
-                    .frame(width: 86, height: 86)
-
-                    if let qe, let otherTok = qe.otherEstimatedTokens {
-                        VStack(alignment: .leading, spacing: 7) {
-                            quotaSplitRow("本机实测", color: tint, tokens: Formatters.tokens(qe.localExactTokens), pct: qe.localUsedPercent)
-                            if qe.syncedPeersExactTokens > 0 {
-                                quotaSplitRow("已同步机", color: tint.opacity(0.62), tokens: Formatters.tokens(qe.syncedPeersExactTokens), pct: qe.syncedPeersUsedPercent)
-                            }
-                            if qe.otherUsedPercent >= 0.8 || qe.syncedPeersExactTokens == 0 {
-                                let otherLabel = qe.syncedPeersExactTokens > 0 ? "未同步端" : "其他设备"
-                                quotaSplitRow(otherLabel, color: tint.opacity(0.28), tokens: "≈" + Formatters.tokens(otherTok), pct: qe.otherUsedPercent)
-                            }
-                            if qe.syncedPeersExactTokens == 0 || qe.otherUsedPercent < 0.8, let remTok = qe.remainingEstimatedTokens {
-                                let remDetail = qe.estimatedRemainingTurns.map { Formatters.turns($0) } ?? "\(Int(max(0, 100 - pct).rounded()))%"
-                                quotaSplitRowWithNote("剩余可用", color: Color.primary.opacity(0.16), tokens: "≈" + Formatters.tokens(remTok), note: remDetail)
-                            }
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 7) {
-                            kv("周期", w.windowLabel)
-                            if let qe, qe.localExactTokens + qe.syncedPeersExactTokens > 0 {
-                                kv("已记录", Formatters.tokens(qe.localExactTokens + qe.syncedPeersExactTokens) + " Token")
-                            } else {
-                                kv("套餐", rl.planType.uppercased())
-                            }
-                            kv("重置", w.resetsAt.map { Formatters.dateTimeShort.string(from: $0) } ?? "-")
-                        }
-                    }
-                }
-                Spacer(minLength: 0)
-                VStack(alignment: .leading, spacing: 3) {
-                    if let pace = w.weeklyPace() {
-                        Text(pace.summaryText)
-                            .font(.system(size: 10.5, weight: pace.level == .fast || pace.level == .critical ? .medium : .regular))
-                            .monospacedDigit()
-                            .foregroundStyle(Palette.pace(pace.level))
-                            .lineLimit(1)
-                    }
-                    HStack(spacing: 4) {
-                        Text("\(w.limitTitle) · \(w.shortCountdownText())")
-                        if let r = w.resetsAt {
-                            Text("(\(Formatters.monthDayShort.string(from: r)) \(Formatters.timeOnly.string(from: r)))")
-                        }
-                    }
-                    .font(.system(size: 10.5))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-            } else {
-                companyCardHeader(company: "OpenAI", product: "Codex", dotColor: Palette.codex, badgeText: "")
-                Spacer()
-                Text("尚未从 Codex 日志中读到额度信息")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-        }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .card()
-    }
-
-    private var googleQuotaCard: some View {
-        let gRL = snap.agyRateLimit
-        let pRL = snap.agyPartnerRateLimit
-        let plan = (gRL?.planType ?? pRL?.planType ?? "Pro").uppercased()
-        let hasAny = gRL?.primary != nil || pRL?.primary != nil
-
-        return VStack(alignment: .leading, spacing: 13) {
-            companyCardHeader(
-                company: "Google",
-                product: "Antigravity",
-                dotColor: Palette.agy,
-                badgeText: hasAny ? "\(plan) · 多机共享" : ""
-            )
-
-            if hasAny {
-                HStack(alignment: .top, spacing: 18) {
-                    googleModelPoolColumn(
-                        poolTitle: "Gemini",
-                        baseColor: Palette.agy,
-                        rl: gRL,
-                        primaryQE: snap.agyQuotaEstimate,
-                        secondaryQE: snap.agyWeeklyQuotaEstimate,
-                        emptyText: "暂无 Gemini 额度数据"
-                    )
-
-                    Divider().opacity(0.45)
-
-                    googleModelPoolColumn(
-                        poolTitle: "Claude & GPT",
-                        baseColor: Palette.partner,
-                        rl: pRL,
-                        primaryQE: snap.agyPartnerQuotaEstimate,
-                        secondaryQE: snap.agyPartnerWeeklyEstimate,
-                        emptyText: "暂无 Claude & GPT 额度数据"
-                    )
-                }
-            } else {
-                Spacer()
-                Text("启动一次 Antigravity 后自动读取 Google 账号下 Gemini 与 Claude & GPT 的 5h / 周限额")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .card()
-    }
-
-    private func googleModelPoolColumn(
-        poolTitle: String,
-        baseColor: Color,
-        rl: RateLimitSnapshot?,
-        primaryQE: QuotaTokenEstimate?,
-        secondaryQE: QuotaTokenEstimate?,
-        emptyText: String
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Dot(color: baseColor, size: 6.5)
-                Text(poolTitle)
-                    .font(.system(size: 12.5, weight: .semibold))
-                Spacer()
-            }
-
-            if let rl, let pw = rl.primary {
-                windowQuotaBlock(window: pw, qe: primaryQE, baseColor: baseColor)
-                if let sw = rl.secondary {
-                    Divider().opacity(0.35)
-                    windowQuotaBlock(window: sw, qe: secondaryQE, baseColor: baseColor)
-                }
-            } else {
-                Spacer()
-                Text(emptyText)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private func windowQuotaBlock(
-        window w: RateLimitWindowInfo,
-        qe: QuotaTokenEstimate?,
-        baseColor: Color
-    ) -> some View {
-        let pct = w.effectiveUsedPercent()
-        let tint = Palette.quota(pct, base: baseColor)
-        let isIdle = w.isIdleFull()
-        let pace = w.weeklyPace()
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(w.limitTitle)
-                    .font(.system(size: 12, weight: .medium))
-                Text(w.shortCountdownText())
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text(Formatters.percent(pct, digits: 0))
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(tint)
-            }
-
-            SplitQuotaBar(
-                totalPercent: pct,
-                localPercent: qe?.localUsedPercent,
-                syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0,
-                color: tint,
-                height: 6
-            )
-
-            HStack(spacing: 8) {
-                if isIdle {
-                    Text("首次调用起算 \(w.shortWindowLabel)")
-                        .foregroundStyle(.tertiary)
-                    Spacer(minLength: 4)
-                    if let rem = qe?.remainingEstimatedTokens, rem > 0 {
-                        let turnNote = qe?.estimatedRemainingTurns.map { " · \(Formatters.turns($0))" } ?? ""
-                        Text("可用 ≈\(Formatters.tokens(rem))\(turnNote)")
-                            .foregroundStyle(.secondary)
-                    }
-                } else if let qe {
-                    HStack(spacing: 4) {
-                        Dot(color: tint, size: 5.5)
-                        Text("本机 \(Formatters.tokens(qe.localExactTokens))")
-                    }
-                    if qe.syncedPeersExactTokens > 0 {
-                        HStack(spacing: 4) {
-                            Dot(color: tint.opacity(0.62), size: 5.5)
-                            Text("同步 \(Formatters.tokens(qe.syncedPeersExactTokens))")
-                        }
-                    } else if qe.otherUsedPercent >= 0.8, let otherTok = qe.otherEstimatedTokens, otherTok > 0 {
-                        HStack(spacing: 4) {
-                            Dot(color: tint.opacity(0.28), size: 5.5)
-                            Text("其他 ≈\(Formatters.tokens(otherTok))")
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    if let pace {
-                        Text(pace.shortBadgeText)
-                            .foregroundStyle(Palette.pace(pace.level))
-                    }
-                    if let rem = qe.remainingEstimatedTokens {
-                        let turnSuffix = (pace == nil && qe.estimatedRemainingTurns != nil)
-                            ? " (\(Formatters.turns(qe.estimatedRemainingTurns!)))"
-                            : ""
-                        Text("余 ≈\(Formatters.tokens(rem))\(turnSuffix)")
-                            .foregroundStyle(.tertiary)
-                    }
-                } else if let r = w.resetsAt {
-                    Text("重置于 \(Formatters.dateTimeShort.string(from: r))")
-                    Spacer()
-                }
-            }
-            .font(.system(size: 10.5))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-        }
-    }
-
-    private func quotaSplitRow(_ label: String, color: Color, tokens: String, pct: Double) -> some View {
-        quotaSplitRowWithNote(label, color: color, tokens: tokens, note: "\(Int(pct.rounded()))%")
-    }
-
-    private func quotaSplitRowWithNote(_ label: String, color: Color, tokens: String, note: String) -> some View {
-        HStack(spacing: 5) {
-            Dot(color: color, size: 6.5)
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(width: 45, alignment: .leading)
-            Text(tokens)
-                .font(.system(size: 11.5, weight: .medium))
-                .monospacedDigit()
-                .lineLimit(1)
-            Text("· \(note)")
-                .font(.system(size: 10.5))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-        }
+        .help("单击固定用量，再次单击查看会话。时间按 UTC+8 显示。")
     }
 
     private var sourceCard: some View {
@@ -1551,7 +1175,7 @@ struct OverviewContent: View {
         let top = Array(snap.projects.prefix(6))
         let maxTok = Double(max(1, top.first?.totalTokens ?? 1))
         return VStack(alignment: .leading, spacing: 12) {
-            CardHeader(title: "项目排行", subtitle: "点击任意项目可直接下钻查看关联会话") {
+            CardHeader(title: "活跃项目") {
                 Button("查看全部") { store.page = .projects }
                     .buttonStyle(.link)
                     .font(.system(size: 12))
@@ -1609,17 +1233,6 @@ struct OverviewContent: View {
         .card(padding: 18)
     }
 
-    private func kv(_ k: String, _ v: String) -> some View {
-        HStack(spacing: 8) {
-            Text(k)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(width: 38, alignment: .leading)
-            Text(v)
-                .font(.system(size: 12, weight: .medium))
-                .monospacedDigit()
-        }
-    }
 }
 
 struct HourTooltip: View {
@@ -1776,7 +1389,7 @@ struct ProjectsPage: View {
                 Table(rows, sortOrder: $store.projectSort) {
                     TableColumn("项目", value: \.project) { r in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(r.project).lineLimit(1)
+                            Text(r.project).lineLimit(1).help(r.projectPath)
                             if !r.projectPath.isEmpty {
                                 Text(r.projectPath)
                                     .font(.system(size: 11))
@@ -1787,20 +1400,20 @@ struct ProjectsPage: View {
                         }
                         .padding(.vertical, 3)
                     }
-                    .width(min: 190, ideal: 260)
+                    .width(min: 108, ideal: 128)
 
                     TableColumn("来源", value: \.providerKey) { r in ProviderDots(providers: r.providers) }
-                        .width(56)
+                        .width(45)
 
                     TableColumn("会话", value: \.sessionCount) { r in
                         Text("\(r.sessionCount)").monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(52)
+                    .width(42)
 
                     TableColumn("调用", value: \.calls) { r in
                         Text(Formatters.integer(r.calls)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(70)
+                    .width(min: 48, ideal: 51, max: 72)
 
                     TableColumn("Token", value: \.totalTokens) { r in
                         HStack(spacing: 10) {
@@ -1810,17 +1423,17 @@ struct ProjectsPage: View {
                                 .frame(width: 58, alignment: .trailing)
                         }
                     }
-                    .width(min: 148, ideal: 180)
+                    .width(min: 80, ideal: 90)
 
                     TableColumn("缓存命中", value: \.hitRate) { r in
                         Text(Formatters.percent(r.hitRate)).monospacedDigit().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(76)
+                    .width(min: 60, ideal: 62, max: 82)
 
                     TableColumn("等效成本", value: \.cost) { r in
                         Text(Formatters.usd(r.cost)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(80)
+                    .width(min: 60, ideal: 62, max: 88)
 
                     TableColumn("明细") { r in
                         Button("会话 →") {
@@ -1830,7 +1443,7 @@ struct ProjectsPage: View {
                         .font(.system(size: 12))
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(64)
+                    .width(51)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false))
                 .contextMenu(forSelectionType: ProjectRow.ID.self) { ids in
@@ -1874,7 +1487,7 @@ struct SessionsPage: View {
                         Image(systemName: "line.3.horizontal.decrease.circle.fill")
                             .foregroundStyle(Palette.codex)
                             .font(.system(size: 12))
-                        Text("下钻：")
+                        Text("筛选")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
 
@@ -1944,93 +1557,123 @@ struct SessionsPage: View {
             if rows.isEmpty && store.snapshot != nil {
                 EmptyStateView()
             } else {
-                HStack(spacing: 0) {
-                    Table(rows, selection: $store.selectedSessionId, sortOrder: $store.sessionSort) {
-                        TableColumn("会话", value: \.title) { r in
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(r.title).lineLimit(1)
-                                    if r.isAutomated {
-                                        Text(r.isSubagent ? "子代理" : "自动评审")
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15)))
-                                    }
-                                }
-                                let multiDev = (store.snapshot?.devices.count ?? 0) > 1
-                                let devPrefix = multiDev ? "\(r.deviceName) · " : ""
-                                Text(devPrefix + (r.gitBranch.isEmpty ? r.project : "\(r.project) · \(r.gitBranch)"))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .padding(.vertical, 3)
-                        }
-                        .width(min: 220, ideal: 310)
-
-                        TableColumn("来源", value: \.sourceTag) { r in
-                            HStack(spacing: 6) {
-                                Dot(color: Palette.provider(r.provider), size: 7)
-                                Text(Palette.sourceName(r.sourceTag)).lineLimit(1)
-                            }
-                        }
-                        .width(min: 90, ideal: 108)
-
-                        TableColumn("模型", value: \.primaryModel) { r in
-                            Text(r.primaryModel).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        .width(min: 115, ideal: 160)
-
-                        TableColumn("峰值上下文", value: \.peakContextTokens) { r in
-                            HStack(spacing: 8) {
-                                InlineBar(ratio: r.peakContextRatio, color: r.peakContextRatio > 0.80 ? Color(nsColor: .systemOrange) : Color.primary.opacity(0.35))
-                                    .frame(width: 42)
-                                Text(Formatters.tokens(r.peakContextTokens)).monospacedDigit()
-                            }
-                        }
-                        .width(min: 108, ideal: 118)
-
-                        TableColumn("Token", value: \.totalTokens) { r in
-                            Text(Formatters.tokens(r.totalTokens)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
-                        }
-                        .width(72)
-
-                        TableColumn("最近活跃", value: \.updatedAt) { r in
-                            Text(Formatters.relative(r.updatedAt)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-                        }
-                        .width(min: 112, ideal: 122)
-                    }
-                    .tableStyle(.inset(alternatesRowBackgrounds: false))
-                    .contextMenu(forSelectionType: SessionRow.ID.self) { ids in
-                        if let sid = ids.first, let row = rows.first(where: { $0.id == sid }) {
-                            Button("查看上下文膨胀诊断") {
-                                store.selectedSessionId = row.id
-                            }
-                            Button("只看项目「\(row.project)」") {
-                                store.projectFilter = row.project
-                            }
+                GeometryReader { geometry in
+                    let selected = store.inspectedSession
+                    let inspectorWidth: CGFloat = geometry.size.width < 850 ? 314 : 348
+                    let available = geometry.size.width - (selected == nil ? 0 : inspectorWidth + 1)
+                    HStack(spacing: 0) {
+                        sessionTable(rows, compact: available < 720)
+                        if let selected {
                             Divider()
-                            Button("复制会话标题") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(row.title, forType: .string)
-                            }
-                            Button("复制会话 ID") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(row.sessionId, forType: .string)
-                            }
+                            SessionInspectorPane(store: store, session: selected)
+                                .frame(width: inspectorWidth)
+                                .background(Palette.canvas)
                         }
-                    }
-
-                    if let sel = store.inspectedSession {
-                        Divider()
-                        SessionInspectorPane(store: store, session: sel)
-                            .frame(width: 348)
                     }
                 }
             }
         }
+    }
+
+    // Separate table declarations also work on macOS 14.0–14.3, before conditional columns.
+    private func sessionTable(_ rows: [SessionRow], compact: Bool) -> some View {
+        Group {
+            if compact {
+                Table(rows, selection: $store.selectedSessionId, sortOrder: $store.sessionSort) {
+                    TableColumn("会话", value: \.title) { sessionTitle($0, compact: true) }
+                        .width(min: 125, ideal: 151)
+                    TableColumn("峰值上下文", value: \.peakContextTokens) { row in
+                        Text(Formatters.tokens(row.peakContextTokens)).monospacedDigit()
+                            .foregroundStyle(row.peakContextRatio > 0.80 ? Color.orange : Color.primary)
+                    }
+                    .width(88)
+                    TableColumn("Token", value: \.totalTokens) { row in
+                        Text(Formatters.tokens(row.totalTokens)).monospacedDigit()
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    .width(72)
+                }
+            } else {
+                Table(rows, selection: $store.selectedSessionId, sortOrder: $store.sessionSort) {
+                    TableColumn("会话", value: \.title) { sessionTitle($0, compact: false) }
+                        .width(min: 145, ideal: 152)
+                    TableColumn("来源", value: \.sourceTag) { r in
+                        HStack(spacing: 6) {
+                            Dot(color: Palette.provider(r.provider), size: 7)
+                            Text(Palette.sourceName(r.sourceTag)).lineLimit(1)
+                        }
+                    }
+                    .width(min: 85, ideal: 88, max: 140)
+
+                    TableColumn("模型", value: \.primaryModel) { r in
+                        Text(r.primaryModel).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .width(min: 86, ideal: 88, max: 185)
+
+                    TableColumn("峰值上下文", value: \.peakContextTokens) { r in
+                        HStack(spacing: 8) {
+                            InlineBar(ratio: r.peakContextRatio, color: r.peakContextRatio > 0.80 ? Color(nsColor: .systemOrange) : Color.primary.opacity(0.35))
+                                .frame(width: 42)
+                            Text(Formatters.tokens(r.peakContextTokens)).monospacedDigit()
+                        }
+                    }
+                    .width(min: 104, ideal: 105, max: 136)
+
+                    TableColumn("Token", value: \.totalTokens) { r in
+                        Text(Formatters.tokens(r.totalTokens)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    .width(72)
+
+                    TableColumn("最近活跃", value: \.updatedAt) { r in
+                        Text(Formatters.relative(r.updatedAt)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                    }
+                    .width(min: 80, ideal: 80, max: 121)
+                }
+            }
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
+        .contextMenu(forSelectionType: SessionRow.ID.self) { ids in
+            if let sid = ids.first, let row = rows.first(where: { $0.id == sid }) {
+                Button("查看上下文膨胀诊断") {
+                    store.selectedSessionId = row.id
+                }
+                Button("只看项目「\(row.project)」") {
+                    store.projectFilter = row.project
+                }
+                Divider()
+                Button("复制会话标题") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(row.title, forType: .string)
+                }
+                Button("复制会话 ID") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(row.sessionId, forType: .string)
+                }
+            }
+        }
+    }
+
+    private func sessionTitle(_ row: SessionRow, compact: Bool) -> some View {
+        let source = Palette.sourceName(row.sourceTag)
+        let multiDevice = (store.snapshot?.devices.count ?? 0) > 1
+        let details = [multiDevice ? row.deviceName : "", row.project,
+                       compact ? row.primaryModel : row.gitBranch].filter { !$0.isEmpty }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                if compact { Dot(color: Palette.provider(row.provider), size: 7) }
+                Text(row.title).lineLimit(1)
+                if row.isAutomated {
+                    Text(row.isSubagent ? "子代理" : "自动评审")
+                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15)))
+                }
+            }
+            Text(details.joined(separator: " · ")).font(.caption)
+                .foregroundStyle(.secondary).lineLimit(1)
+        }
+        .padding(.vertical, 3)
+        .help("\(row.title)\n\(source) · \(row.primaryModel) · \(Formatters.relative(row.updatedAt))")
     }
 
     private func filterPill(label: String, onRemove: @escaping () -> Void) -> some View {
@@ -2310,25 +1953,25 @@ struct ModelsPage: View {
                     TableColumn("模型", value: \.model) { r in
                         HStack(spacing: 8) {
                             Dot(color: Palette.provider(r.provider), size: 7)
-                            Text(r.model).lineLimit(1)
+                            Text(r.model).lineLimit(1).help(r.model)
                         }
                     }
-                    .width(min: 185, ideal: 232)
+                    .width(min: 104, ideal: 112)
 
                     TableColumn("调用", value: \.calls) { r in
                         Text(Formatters.integer(r.calls)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(70)
+                    .width(min: 48, ideal: 51, max: 72)
 
                     TableColumn("新增输入", value: \.uncached) { r in
                         Text(Formatters.tokens(r.uncached)).monospacedDigit().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(80)
+                    .width(min: 60, ideal: 62, max: 88)
 
                     TableColumn("输出", value: \.output) { r in
                         Text(Formatters.tokens(r.output)).monospacedDigit().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(72)
+                    .width(min: 48, ideal: 54, max: 72)
 
                     TableColumn("Token", value: \.totalTokens) { r in
                         HStack(spacing: 10) {
@@ -2336,17 +1979,17 @@ struct ModelsPage: View {
                             Text(Formatters.tokens(r.totalTokens)).monospacedDigit().frame(width: 58, alignment: .trailing)
                         }
                     }
-                    .width(min: 148, ideal: 180)
+                    .width(min: 80, ideal: 90)
 
                     TableColumn("缓存命中", value: \.hitRate) { r in
                         Text(Formatters.percent(r.hitRate)).monospacedDigit().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(76)
+                    .width(min: 60, ideal: 62, max: 82)
 
                     TableColumn("等效成本", value: \.cost) { r in
                         Text(Formatters.usd(r.cost)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(80)
+                    .width(min: 60, ideal: 62, max: 88)
 
                     TableColumn("明细") { r in
                         Button("会话 →") {
@@ -2356,7 +1999,7 @@ struct ModelsPage: View {
                         .font(.system(size: 12))
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .width(64)
+                    .width(51)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false))
                 .contextMenu(forSelectionType: ModelRow.ID.self) { ids in

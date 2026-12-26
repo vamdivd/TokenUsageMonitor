@@ -67,9 +67,9 @@ enum SnapshotRenderer {
 
         for dark in [false, true] {
             let tag = dark ? "dark" : "light"
-            render(PopoverView(store: store), width: 340, height: nil, dark: dark, path: "\(outDir)/popover-\(tag).png")
+            render(PopoverView(store: store), width: PopoverView.width, height: nil, dark: dark, path: "\(outDir)/popover-\(tag).png")
             store.page = .overview
-            render(OverviewContent(store: store).padding(24), width: 1010, height: nil, dark: dark, path: "\(outDir)/overview-\(tag).png")
+            render(OverviewContent(store: store).padding(22).background(Palette.canvas), width: 1010, height: nil, dark: dark, path: "\(outDir)/overview-\(tag).png")
         }
 
         // Render Today (`今日`) 24-hour intraday Overview with Peak Hour Pinned (verifies non-overlapping side tooltip & pinned header button!)
@@ -79,21 +79,43 @@ enum SnapshotRenderer {
             store.pinnedHour = peakH.hour
             store.latchedHour = peakH.hour
         }
-        render(OverviewContent(store: store).padding(24), width: 1010, height: nil, dark: true, path: "\(outDir)/overview-today-dark.png")
+        render(OverviewContent(store: store).padding(22).background(Palette.canvas), width: 1010, height: nil, dark: true, path: "\(outDir)/overview-today-dark.png")
         store.clearAllChartSelections()
         store.daysWindow = .d30
         store.providerFilter = .antigravity
         store.reaggregateSynchronously()
-        render(OverviewContent(store: store).padding(24), width: 1010, height: nil, dark: true, path: "\(outDir)/overview-google-dark.png")
+        render(OverviewContent(store: store).padding(22).background(Palette.canvas), width: 1010, height: nil, dark: true, path: "\(outDir)/overview-google-dark.png")
         store.providerFilter = .all
         store.reaggregateSynchronously()
 
         render(DashboardView(store: store), width: 1220, height: 820, dark: true, path: "\(outDir)/window-dark.png")
+        render(DashboardView(store: store), width: 1220, height: 820, dark: false, path: "\(outDir)/window-light.png")
+        render(CurrentQuotas(store: store, expanded: true).padding(22).background(Palette.canvas),
+               width: 725, height: nil, dark: false, path: "\(outDir)/quotas-expanded.png")
+        store.popoverPane = .projects
+        render(PopoverView(store: store), width: PopoverView.width, height: nil, dark: false, path: "\(outDir)/popover-projects.png")
+        store.popoverPane = .sources
+        render(PopoverView(store: store), width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/popover-sources.png")
+        store.popoverPane = .trend
         store.page = .quotaHistory
         render(DashboardView(store: store), width: 1000, height: 660, dark: false, path: "\(outDir)/history-small.png")
+        render(DashboardView(store: store), width: 1220, height: 820, dark: true, path: "\(outDir)/history-dark.png")
+        store.historyPeriod = .fiveHours
+        render(DashboardView(store: store), width: 1220, height: 820, dark: false, path: "\(outDir)/history-hours.png")
+        store.historyPeriod = .weekly
         store.page = .overview
+        render(DashboardView(store: store), width: 1000, height: 660, dark: false, path: "\(outDir)/window-small.png")
+        store.search = "monitor-snapshot-no-match-\(UUID().uuidString)"
+        store.reaggregateSynchronously()
+        render(DashboardView(store: store), width: 1000, height: 660, dark: false, path: "\(outDir)/window-empty.png")
+        store.search = ""
+        store.reaggregateSynchronously()
         render(ProjectsPage(store: store), width: 1010, height: 620, dark: false, path: "\(outDir)/projects-light.png")
         render(SessionsPage(store: store), width: 1010, height: 620, dark: true, path: "\(outDir)/sessions-dark.png")
+
+        render(ProjectsPage(store: store), width: 725, height: 460, dark: true, path: "\(outDir)/projects-small.png")
+        render(ModelsPage(store: store), width: 725, height: 380, dark: false, path: "\(outDir)/models-small.png")
+        render(SessionsPage(store: store), width: 725, height: 490, dark: true, path: "\(outDir)/sessions-small.png")
 
         // Render Session Context-Bloat Inspector Drawer open on a rich local multi-step session
         if let richSession = store.snapshot?.sessions.filter({ $0.isLocalDevice && $0.calls >= 15 }).max(by: { $0.peakContextTokens < $1.peakContextTokens })
@@ -103,7 +125,8 @@ enum SnapshotRenderer {
             store.hideAutomatedSessions = true
             store.reaggregateSynchronously()
             store.selectedSessionId = richSession.id
-            render(SessionsPage(store: store), width: 1180, height: 640, dark: true, path: "\(outDir)/sessions-inspector-dark.png")
+            render(SessionsPage(store: store), width: 960, height: 640, dark: true, path: "\(outDir)/sessions-inspector-dark.png")
+            render(SessionsPage(store: store), width: 725, height: 600, dark: false, path: "\(outDir)/sessions-inspector-small.png")
             store.selectedSessionId = nil
             store.projectFilter = nil
             store.hideAutomatedSessions = false
@@ -111,8 +134,11 @@ enum SnapshotRenderer {
         }
 
         render(ModelsPage(store: store), width: 1010, height: 360, dark: false, path: "\(outDir)/models-light.png")
-        render(SettingsView(store: store), width: 520, height: nil, dark: false, path: "\(outDir)/settings-light.png")
-        render(SettingsView(store: store), width: 520, height: nil, dark: true, path: "\(outDir)/settings-dark.png")
+        render(SettingsView(store: store), width: 550, height: nil, dark: false, path: "\(outDir)/settings-light.png")
+        render(SettingsView(store: store), width: 550, height: nil, dark: true, path: "\(outDir)/settings-dark.png")
+
+        render(SettingsView(store: store, initial: .sync), width: 550, height: nil, dark: false, path: "\(outDir)/settings-sync.png")
+        render(SettingsView(store: store, initial: .data), width: 550, height: nil, dark: false, path: "\(outDir)/settings-data.png")
 
         // Also render an in-memory multi-device preview (never persisted to disk) to verify sidebar device filter & 3-segment quota ring
         let nowEp = Date().timeIntervalSince1970
@@ -161,7 +187,7 @@ enum SnapshotRenderer {
         let multiStore = UsageStore(autoStart: false)
         multiStore.deviceAliases = ["office01": "工位 Mac"]
         multiStore.loadSynchronously(simulatedPeers: [mockPeer])
-        render(SettingsView(store: multiStore, previewConnected: true), width: 520, height: nil, dark: true, path: "\(outDir)/settings-connected-dark.png")
+        render(SettingsView(store: multiStore, previewConnected: true, initial: .sync), width: 550, height: nil, dark: true, path: "\(outDir)/settings-connected-dark.png")
         render(DashboardView(store: multiStore), width: 1220, height: 820, dark: true, path: "\(outDir)/window-multidevice-dark.png")
 
         // Preview in-app one-click self-update banner in menu bar popover
@@ -177,7 +203,7 @@ enum SnapshotRenderer {
             publishedBy: "MacBook Pro",
             notes: "新增更新提示条 · 点右侧按钮自动校验 SHA-256 并热替换重启"
         )
-        render(PopoverView(store: multiStore), width: 340, height: nil, dark: true, path: "\(outDir)/popover-update-dark.png")
+        render(PopoverView(store: multiStore), width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/popover-update-dark.png")
         exit(0)
     }
 }

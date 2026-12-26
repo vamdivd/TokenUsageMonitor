@@ -4,10 +4,15 @@ import AppKit
 // MARK: - Palette
 
 enum Palette {
-    static let codex = Color(nsColor: .systemIndigo)
-    static let agy = Color(nsColor: .systemTeal)
+    static let codex = Color(nsColor: .systemBlue)
+    static let agy = Color(nsColor: .systemMint)
     static let partner = Color(nsColor: .systemPurple)
-    static let cache = Color(nsColor: .systemIndigo).opacity(0.38)
+    // System orange is intended for graphics. Give small changes stronger text contrast.
+    static let decrease = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? .systemOrange : NSColor(srgbRed: 0.66, green: 0.29, blue: 0.02, alpha: 1)
+    })
+    static let cache = Color(nsColor: .systemIndigo).opacity(0.58)
     static let fresh = Color(nsColor: .systemBlue)
     static let output = Color(nsColor: .systemOrange)
 
@@ -39,6 +44,18 @@ enum Palette {
         }
     }
 
+    // Neutral backgrounds leave system colors free for actions and chart series.
+    static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 0.105, alpha: 1)
+            : NSColor(srgbRed: 0.956, green: 0.959, blue: 0.970, alpha: 1)
+    })
+    static let surface = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 0.158, alpha: 1) : .white
+    })
+    static let separator = Color(nsColor: .separatorColor)
+
     static let providerDomain = ["Codex", "Antigravity"]
     static let providerRange: [Color] = [codex, agy]
     static let typeDomain = ["缓存读取", "新增输入", "输出"]
@@ -58,32 +75,54 @@ enum Palette {
 // MARK: - Typography
 
 extension Font {
-    static let hero = Font.system(size: 34, weight: .semibold, design: .rounded)
-    static let metric = Font.system(size: 26, weight: .semibold, design: .rounded)
-    static let cardTitle = Font.system(size: 13, weight: .semibold)
+    static let hero = Font.system(size: 36, weight: .bold, design: .rounded)
+    static let metric = Font.system(size: 24, weight: .semibold, design: .rounded)
+    static let cardTitle = Font.system(size: 15, weight: .semibold)
 }
 
 // MARK: - Components
 
 struct CardBackground: ViewModifier {
-    var padding: CGFloat = 16
+    var padding: CGFloat = 18
+    @Environment(\.colorSchemeContrast) private var contrast
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
         content
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.primary.opacity(0.035))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-            )
+            .background(shape.fill(Palette.surface))
+            .overlay(shape.strokeBorder(Palette.separator.opacity(contrast == .increased ? 1 : 0.35), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.035), radius: 3, y: 1)
     }
 }
 
 extension View {
-    func card(padding: CGFloat = 16) -> some View { modifier(CardBackground(padding: padding)) }
+    func card(padding: CGFloat = 18) -> some View { modifier(CardBackground(padding: padding)) }
+}
+
+struct NavigationRowStyle: ButtonStyle {
+    var selected: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        Row(configuration: configuration, selected: selected, reduceMotion: reduceMotion)
+    }
+
+    private struct Row: View {
+        let configuration: ButtonStyle.Configuration
+        let selected: Bool
+        let reduceMotion: Bool
+        @ViewState private var inside = false
+        var body: some View {
+            configuration.label
+                .contentShape(Rectangle())
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.16) :
+                        Color.primary.opacity(configuration.isPressed ? 0.12 : (inside ? 0.065 : 0))))
+                .onHover { inside = $0 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: inside)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
 }
 
 struct Dot: View {
@@ -114,38 +153,49 @@ struct InlineBar: View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.07))
-                Capsule()
-                    .fill(color)
-                    .frame(width: max(height, geo.size.width * CGFloat(min(1, max(0, ratio)))))
+                if ratio > 0 {
+                    Capsule().fill(color).frame(width: min(geo.size.width, max(1, geo.size.width * CGFloat(ratio))))
+                }
             }
         }
         .frame(height: height)
     }
 }
 
-struct MetricTile: View {
+struct UsageMetric: View {
     let title: String
+    let symbol: String
+    let color: Color
     let value: String
     let caption: String
-    var valueColor: Color = .primary
+    var isPrimary = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.metric)
-                .monospacedDigit()
-                .foregroundStyle(valueColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).foregroundStyle(color).accessibilityHidden(true)
+                Text(title).foregroundStyle(.secondary)
+            }
+            .font(.system(size: 12, weight: .medium))
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(value)
+                    .font(isPrimary ? .hero : .metric)
+                    .monospacedDigit()
+                    .minimumScaleFactor(0.65)
+                    .lineLimit(1)
+                if isPrimary {
+                    Text("Token").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            .frame(height: 40, alignment: .leading)
             Text(caption)
-                .font(.system(size: 12))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
-        .card()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -207,7 +257,7 @@ struct SplitQuotaBar: View {
                 Capsule().fill(Color.primary.opacity(0.07))
                 if tot > 0 {
                     Capsule()
-                        .fill((hasUnsynced || hasSynced) ? color.opacity(0.26) : color)
+                        .fill((hasUnsynced || hasSynced) ? color.opacity(0.43) : color)
                         .frame(width: max(height, geo.size.width * CGFloat(tot)))
                 }
                 if (loc + syn) > 0 && hasSynced {
@@ -232,6 +282,7 @@ struct QuotaRing: View {
     var syncedPeersPercent: Double = 0
     var baseColor: Color = Palette.codex
     var lineWidth: CGFloat = 9
+    var compact = false
     var body: some View {
         let tint = Palette.quota(percent, base: baseColor)
         let tot = CGFloat(min(100, max(0, percent)) / 100)
@@ -244,7 +295,7 @@ struct QuotaRing: View {
             if tot > 0 {
                 Circle()
                     .trim(from: 0, to: tot)
-                    .stroke((hasUnsynced || hasSynced) ? tint.opacity(0.26) : tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                    .stroke((hasUnsynced || hasSynced) ? tint.opacity(0.43) : tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
             if (loc + syn) > 0 && hasSynced {
@@ -260,13 +311,15 @@ struct QuotaRing: View {
                     .rotationEffect(.degrees(-90))
             }
             VStack(spacing: 0) {
-                Text("\(Int(percent.rounded()))%")
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                Text(Formatters.percent(percent, digits: 0))
+                    .font(.system(size: compact ? 15 : 21, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                Text("已使用")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                if !compact { Text("已使用").font(.caption).foregroundStyle(.secondary) }
             }
         }
     }
 }
+
+// The standalone Command Line Tools provide the State property wrapper, but
+// some SDKs also expose a same-name macro without its SwiftUI macro plug-in.
+typealias ViewState<Value> = SwiftUI.State<Value>

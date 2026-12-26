@@ -5,18 +5,51 @@ struct SettingsView: View {
     @ObservedObject var store: UsageStore
     var previewConnected: Bool = false
 
+    enum Pane: Hashable { case general, sync, data }
+    @ViewState private var pane: Pane
+
+    init(store: UsageStore, previewConnected: Bool = false, initial: Pane = .general) {
+        self.store = store
+        self.previewConnected = previewConnected
+        self._pane = ViewState(initialValue: initial)
+    }
+
     var body: some View {
+        VStack(spacing: 0) {
+            Picker("设置分类", selection: $pane) {
+                Text("通用").tag(Pane.general)
+                Text("设备与更新").tag(Pane.sync)
+                Text("数据").tag(Pane.data)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 306)
+            .padding(.vertical, 13)
+            Divider()
+            switch pane {
+            case .general: general
+            case .sync: sync
+            case .data: data
+            }
+        }
+        .frame(width: 550, height: min(510, (NSScreen.main?.visibleFrame.height ?? 800) - 100))
+        .environment(\.locale, Locale(identifier: "zh_CN"))
+    }
+
+    private var general: some View {
         Form {
-            Section("菜单栏与提醒") {
+            Section("外观") {
                 Picker("显示内容", selection: $store.menuBarStyle) {
                     ForEach(MenuBarDisplayStyle.allCases) { Text($0.label).tag($0) }
                 }
                 Picker("Dock 与 ⌘Tab", selection: $store.dockMode) {
                     ForEach(DockVisibilityMode.allCases) { Text($0.label).tag($0) }
                 }
-                Toggle("全局快捷键 (⌥⌘T) 呼出/收起主面板", isOn: $store.globalHotkeyEnabled)
+            }
+            Section("快捷键与通知") {
+                Toggle("按 ⌥⌘T 显示或隐藏主窗口", isOn: $store.globalHotkeyEnabled)
                     .toggleStyle(.switch)
-                Toggle("额度预警与满血恢复通知", isOn: $store.quotaNotificationsEnabled)
+                Toggle("额度预警与重置通知", isOn: $store.quotaNotificationsEnabled)
                     .toggleStyle(.switch)
                 Toggle("登录时自动启动", isOn: Binding(
                     get: { store.launchAtLogin },
@@ -25,13 +58,28 @@ struct SettingsView: View {
                 .toggleStyle(.switch)
             }
 
+            Section("导航") {
+                LabeledContent("切换页面", value: "⌘1 至 ⌘5")
+                LabeledContent("刷新用量", value: "⌘R")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var sync: some View {
+        Form {
             if store.isGitHubConnected || previewConnected {
                 connectedSyncSection
             } else {
                 unconnectedSyncSection
             }
+        }
+        .formStyle(.grouped)
+    }
 
-            Section("本地数据") {
+    private var data: some View {
+        Form {
+            Section("日志扫描") {
                 Picker("自动刷新", selection: $store.refreshIntervalSeconds) {
                     Text("每 15 秒").tag(15)
                     Text("每 30 秒").tag(30)
@@ -44,23 +92,25 @@ struct SettingsView: View {
                         .disabled(store.isRefreshing)
                         .help("重新读取全部本机日志并重建解析缓存，保留原始日志和额度历史。")
                 }
+            }
+            Section("数据来源") {
                 LabeledContent("Codex") {
                     Text(UsageCollectorEngine.codexHome).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }
                 LabeledContent("Antigravity") {
                     Text("~/.gemini/antigravity").foregroundStyle(.secondary)
                 }
+            }
+            Section("单价与导出") {
                 LabeledContent("参考单价") {
                     Button("编辑 pricing.json…") { store.openPricingFile() }
                 }
                 LabeledContent("导出") {
-                    Button("导出当前视图为 JSON…") { store.exportJSON() }
+                    Button("导出 JSON…") { store.exportJSON() }
                 }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: min((store.isGitHubConnected || previewConnected) ? 830 : 745,
-                                       (NSScreen.main?.visibleFrame.height ?? 900) - 80))
     }
 
     // MARK: Unconnected One-Click Wizard
@@ -95,12 +145,12 @@ struct SettingsView: View {
                     }
                 } else {
                     HStack(spacing: 8) {
-                        Button("去 GitHub 一键生成…") {
+                        Button("在 GitHub 生成…") {
                             store.startOneClickGitHubSetup()
                         }
                         .buttonStyle(.borderedProminent)
 
-                        Button("粘贴已有 Token") {
+                        Button("粘贴 Token") {
                             store.pasteTokenFromClipboardAndConnect()
                         }
 
@@ -122,7 +172,7 @@ struct SettingsView: View {
         } header: {
             Text("多机同步")
         } footer: {
-            Text("使用方法：点「去 GitHub 一键生成」（网页已自动填好备注并勾好唯一的 gist 权限）→ 滚到网页底部点绿色 Generate token 并点复制 → 切回本窗口即自动完成绑定。其他机器用同一账号做相同操作会自动配对同一私密账本，无需填写 Gist ID。")
+            Text("在 GitHub 生成仅含 gist 权限的 Token，复制后返回此窗口完成连接。在其他设备使用同一账号即可配对。同步内容包含小时统计、额度读数、设备名、项目路径、分支和脱敏标题。标题可能取自首条消息。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -136,7 +186,7 @@ struct SettingsView: View {
             LabeledContent("GitHub 账号") {
                 HStack(spacing: 8) {
                     Dot(color: Color(nsColor: .systemGreen), size: 7)
-                    Text(store.githubUsername.isEmpty ? "已绑定本机同步凭证" : "@\(store.githubUsername)")
+                    Text(store.githubUsername.isEmpty ? "已连接" : "@\(store.githubUsername)")
                         .font(.system(size: 12.5, weight: .medium))
                     Button("断开") {
                         store.disconnectGitHub()
@@ -237,7 +287,7 @@ struct SettingsView: View {
             }
 
             LabeledContent("远端机器") {
-                Button("复制远端单次同步命令") {
+                Button("复制同步命令") {
                     store.copyRemoteSyncSetupCommand()
                 }
                 .controlSize(.small)
@@ -280,7 +330,7 @@ struct SettingsView: View {
 
                             Button(store.isPublishingUpdate
                                    ? "推送中…"
-                                   : (cloudAlreadyCurrent ? "云端已同步 (重新推送)" : "推送本机版本至其他设备")) {
+                                   : (cloudAlreadyCurrent ? "重新发布" : "发布本机版本")) {
                                 store.publishCurrentAppToOtherDevices()
                             }
                             .controlSize(.small)

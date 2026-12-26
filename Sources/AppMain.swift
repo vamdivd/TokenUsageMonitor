@@ -72,8 +72,17 @@ struct TokenUsageApp: App {
         .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandMenu("前往") {
+                ForEach(Array(SidebarPage.allCases.enumerated()), id: \.element) { index, page in
+                    Button(page.title) {
+                        store.page = page
+                        store.openDashboard()
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+                }
+            }
             CommandGroup(after: .toolbar) {
-                Button("刷新数据") { store.refresh(force: false) }
+                Button("刷新数据") { store.refreshAndSync() }
                     .keyboardShortcut("r")
             }
         }

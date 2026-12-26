@@ -25,6 +25,10 @@ final class UsageStore: ObservableObject {
     }
     @Published var historyPeriod: QuotaPeriod = .weekly { didSet { selectedCycleID = nil } }
     @Published var selectedCycleID: String?
+    var quotaGroups: [QuotaGroup] {
+        guard let overview else { return [] }
+        return QuotaGroup.available(overview, cycles: quotaCycles)
+    }
     var visibleCycles: [QuotaCycle] {
         quotaCycles.filter { $0.pool == historyPool && $0.period == historyPeriod }
     }
@@ -52,9 +56,10 @@ final class UsageStore: ObservableObject {
     }
     @Published var search: String = "" { didSet { scheduleSearch() } }
 
-    // UI state (kept here because @State macros are unavailable in the CLI toolchain)
+    // UI state shared by windows and the menu bar.
     @Published var page: SidebarPage? = .overview
     @Published var chartMode: ChartStackMode = .provider
+    @Published var popoverPane: PopoverPane = .trend
     @Published var popoverProjectScope: PopoverProjectScope = .today
     @Published var popoverTrendScope: PopoverTrendScope = .todayHourly {
         didSet {
@@ -400,6 +405,20 @@ final class UsageStore: ObservableObject {
         Filters(days: daysWindow, provider: providerFilter, device: deviceFilter, project: projectFilter,
                 day: dayFilter, hour: hourFilter, model: modelFilter, hideAutomated: hideAutomatedSessions,
                 query: search.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    func refreshAndSync() {
+        refresh()
+        if gistSyncEnabled { syncGistNow(silent: true) }
+    }
+
+    func showQuota(_ pool: QuotaPool, window: RateLimitWindowInfo, openWindow: Bool = false) {
+        let cycle = QuotaHistory.current(in: quotaCycles, pool: pool, window: window)
+        historyPool = pool
+        if let period = QuotaPeriod(rawValue: window.windowMinutes) { historyPeriod = period }
+        selectedCycleID = cycle?.id
+        page = .quotaHistory
+        if openWindow { openDashboard() }
     }
 
     func refresh(force: Bool = false) {
@@ -1195,7 +1214,7 @@ final class UsageStore: ObservableObject {
     var menuBarTitle: String {
         guard let ov = overview else { return "" }
         let today = Formatters.compactTokens(ov.today.totalTokens)
-        let oaPct: Int? = ov.rateLimit.flatMap { $0.primary != nil ? Int(round($0.peakEffectiveUsedPercent())) : nil }
+        let oaPct = quotaGroups.first { $0.pool == .codex }?.windows.map { Int($0.value.effectiveUsedPercent().rounded()) }.max()
         let gPct: Int? = ov.agyRateLimit.flatMap { $0.primary != nil ? Int(round($0.peakEffectiveUsedPercent())) : nil }
         let pPct: Int? = ov.agyPartnerRateLimit.flatMap { $0.primary != nil ? Int(round($0.peakEffectiveUsedPercent())) : nil }
 

@@ -9,7 +9,7 @@ struct MenuBarLabel: View {
     var body: some View {
         let title = store.menuBarTitle
         let ov = store.overview
-        let oa = ov?.rateLimit?.peakEffectiveUsedPercent() ?? 0
+        let oa = store.quotaGroups.first { $0.pool == .codex }?.windows.map { $0.value.effectiveUsedPercent() }.max() ?? 0
         let gm = ov?.agyRateLimit?.peakEffectiveUsedPercent() ?? 0
         let cl = ov?.agyPartnerRateLimit?.peakEffectiveUsedPercent() ?? 0
         HStack(spacing: 4) {
@@ -93,73 +93,26 @@ struct PopoverView: View {
     @ObservedObject var store: UsageStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var snap: DashboardSnapshot { store.overview ?? .placeholder }
 
+    static let width: CGFloat = 364
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-
-            if let upd = store.availableUpdate {
-                updateBanner(upd)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-            } else if let upgradedVer = store.upgradedToastVersion {
-                upgradedToastBanner(upgradedVer)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
+        let maxHeight = max(380, (NSScreen.main?.visibleFrame.height ?? 850) - 48)
+        VStack(spacing: 0) {
+            ViewThatFits(in: .vertical) {
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView { content }.frame(height: maxHeight - 52)
             }
-
-            hero
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-
-            let hasOpenAI = snap.rateLimit?.primary != nil
-            let hasGoogle = snap.agyRateLimit?.primary != nil || snap.agyPartnerRateLimit?.primary != nil
-            if hasOpenAI || hasGoogle {
-                VStack(alignment: .leading, spacing: 13) {
-                    if let rl = snap.rateLimit, let w = rl.primary {
-                        popoverOpenAISection(rl: rl, w: w, qe: snap.quotaEstimate)
-                    }
-                    if hasOpenAI && hasGoogle {
-                        Divider().opacity(0.45)
-                    }
-                    if hasGoogle {
-                        popoverGoogleSection(
-                            geminiRL: snap.agyRateLimit,
-                            gemini5hQE: snap.agyQuotaEstimate,
-                            geminiWeekQE: snap.agyWeeklyQuotaEstimate,
-                            partnerRL: snap.agyPartnerRateLimit,
-                            partner5hQE: snap.agyPartnerQuotaEstimate,
-                            partnerWeekQE: snap.agyPartnerWeeklyEstimate
-                        )
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-            }
-
-            divider
-
-            weekChart
-                .padding(.horizontal, 16)
-
-            divider
-
-            sources
-                .padding(.horizontal, 16)
-
-            divider
-
-            projects
-                .padding(.horizontal, 16)
-                .padding(.bottom, 14)
-
+            Divider()
             footer
         }
-        .frame(width: 340)
+        .frame(width: Self.width)
+        .frame(maxHeight: maxHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Palette.canvas)
         .redacted(reason: store.overview == nil ? .placeholder : [])
         .environment(\.locale, Locale(identifier: "zh_CN"))
         .background(
@@ -179,37 +132,90 @@ struct PopoverView: View {
         }
     }
 
-    private var divider: some View {
-        Divider().padding(.horizontal, 16).padding(.vertical, 14)
+    private var content: some View {
+        let groups = store.quotaGroups
+        return VStack(alignment: .leading, spacing: 14) {
+            header
+            if let update = store.availableUpdate {
+                updateBanner(update)
+            } else if let version = store.upgradedToastVersion {
+                upgradedToastBanner(version)
+            }
+            hero
+            if !groups.isEmpty {
+                VStack(spacing: 10) {
+                    ForEach(groups) { group in
+                        if group.id != groups.first?.id { Divider() }
+                        quotaPanel(group)
+                    }
+                    if let hint = googleFailoverTip(geminiRL: snap.agyRateLimit, partnerRL: snap.agyPartnerRateLimit) {
+                        Label(hint, systemImage: "arrow.triangle.branch")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .card(padding: 14)
+            }
+            HStack {
+                Picker("用量详情", selection: $store.popoverPane) {
+                    ForEach(PopoverPane.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                Spacer(minLength: 6)
+                switch store.popoverPane {
+                case .trend:
+                    Picker("趋势范围", selection: $store.popoverTrendScope) {
+                        Text("今日分时").tag(PopoverTrendScope.todayHourly)
+                        Text("近 7 天").tag(PopoverTrendScope.weekDaily)
+                    }
+                    .labelsHidden().pickerStyle(.menu).fixedSize().controlSize(.small)
+                case .projects:
+                    Picker("项目范围", selection: $store.popoverProjectScope) {
+                        Text("今日").tag(PopoverProjectScope.today)
+                        Text("近 30 天").tag(PopoverProjectScope.d30)
+                    }
+                    .labelsHidden().pickerStyle(.menu).fixedSize().controlSize(.small)
+                case .sources:
+                    Text("近 30 天").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            Group {
+                switch store.popoverPane {
+                case .trend: weekChart
+                case .sources: sources
+                case .projects: projects
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 126, alignment: .topLeading)
+            .padding(.horizontal, 2)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 15)
+        .padding(.bottom, 10)
     }
 
-    // MARK: Sections
-
     private var header: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("今日用量")
-                    .font(.system(size: 13, weight: .semibold))
-                Text(store.overview.map { ov in
-                    let devInfo = ov.devices.count > 1 ? " · \(ov.devices.count) 台设备" : ""
-                    return "更新于 \(Formatters.timeOnly.string(from: ov.generatedAt))\(devInfo)"
-                } ?? "正在读取…")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+        HStack(spacing: 5) {
+            Text("今日用量").font(.headline)
+            if let overview = store.overview {
+                Text(Formatters.timeOnly.string(from: overview.generatedAt) + " 更新")
+                    .font(.caption).foregroundStyle(.secondary)
+                if overview.devices.count > 1 {
+                    Text("· \(overview.devices.count) 台设备").font(.caption).foregroundStyle(.secondary)
+                }
             }
             Spacer()
-            iconButton("arrow.clockwise", help: "刷新") {
-                store.refresh(force: false)
-                if store.gistSyncEnabled { store.syncGistNow(silent: true) }
-            }
+            iconButton("arrow.clockwise", help: "刷新用量") { store.refreshAndSync() }
+                .disabled(store.isRefreshing || store.isSyncingGist)
                 .rotationEffect(.degrees(store.isRefreshing ? 180 : 0))
-                .animation(.easeInOut(duration: 0.4), value: store.isRefreshing)
-            iconButton("clock.arrow.circlepath", help: "额度历史 · 对比每轮可用 Token") {
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: store.isRefreshing)
+            iconButton("clock.arrow.circlepath", help: "额度历史") {
                 store.page = .quotaHistory
                 store.openDashboard()
             }
-            iconButton("macwindow", help: "打开面板") { store.openDashboard() }
         }
+        .padding(.horizontal, 2)
     }
 
     private func updateBanner(_ upd: ReleaseManifest) -> some View {
@@ -290,211 +296,92 @@ struct PopoverView: View {
     }
 
     private var hero: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(Formatters.tokens(snap.today.totalTokens))
-                    .font(.hero)
-                    .monospacedDigit()
-                Text("tokens")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(Formatters.tokens(snap.today.totalTokens)).font(.hero).monospacedDigit()
+                Text("Token").font(.body.weight(.medium)).foregroundStyle(.secondary)
             }
-            HStack(spacing: 24) {
+            .help("\(Formatters.integer(Int(snap.today.totalTokens))) Token")
+            HStack(spacing: 12) {
+                stat(Formatters.integer(snap.today.calls), "调用次数")
+                Divider().frame(height: 27)
+                stat(Formatters.percent(snap.today.cacheHitRate), "缓存命中率")
+                Divider().frame(height: 27)
                 stat(Formatters.usd(snap.today.estCostUSD), "等效成本")
-                stat(Formatters.percent(snap.today.cacheHitRate), "缓存命中")
-                stat(Formatters.integer(snap.today.calls), "次调用")
+            }
+        }
+        .padding(.horizontal, 3)
+    }
+
+    private func quotaPanel(_ group: QuotaGroup) -> some View {
+        let plan = group.rate.planType
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Dot(color: group.pool.tint, size: 7)
+                Text(group.pool.name).font(.headline)
+                if !plan.isEmpty && plan.lowercased() != "unknown" {
+                    Text(plan.uppercased()).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let pace = group.windows.first(where: { $0.id == QuotaPeriod.weekly.rawValue })?.value.weeklyPace() {
+                    Text(pace.shortBadgeText).font(.caption).foregroundStyle(Palette.pace(pace.level))
+                }
+            }
+            ForEach(group.windows) { item in
+                windowButton(item, pool: group.pool)
+            }
+            if let qe = group.primary, group.pool == .codex, let rem = qe.remainingEstimatedTokens {
+                HStack(spacing: 4) {
+                    Text("\(group.rate.primary?.windowLabel ?? "本轮")预计剩余 \(Formatters.tokens(rem)) Token")
+                    if let turns = qe.estimatedRemainingTurns { Text("· \(Formatters.turns(turns))") }
+                }
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .help("本机 \(Formatters.tokens(qe.localExactTokens)) · 同步 \(Formatters.tokens(qe.syncedPeersExactTokens))")
             }
         }
     }
 
-    private func companyHeaderRow(company: String, product: String, dotColor: Color, plan: String) -> some View {
-        HStack(spacing: 6) {
-            Dot(color: dotColor, size: 7)
-            Text(company)
-                .font(.system(size: 12.5, weight: .semibold))
-            Text(product)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            Text(plan.uppercased())
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15)))
-            Spacer()
-            Text("多机共享")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-        }
-    }
-
-    private func popoverNestedBlock<Content: View>(accentColor: Color, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            content()
-        }
-        .padding(.leading, 11)
-        .overlay(alignment: .leading) {
-            Capsule()
-                .fill(accentColor.opacity(0.6))
-                .frame(width: 2)
-                .padding(.vertical, 1)
-        }
-        .padding(.leading, 3)
-    }
-
-    private func codexWindowLine(_ window: RateLimitWindowInfo) -> some View {
-        let cycle = QuotaHistory.current(in: store.quotaCycles, pool: .codex, window: window)
-        let used = window.effectiveUsedPercent()
-        return HStack(spacing: 6) {
-            Text(window.limitTitle)
-                .font(.system(size: 11.5, weight: .medium))
-            if let cycle, cycle.recordedTokens > 0 {
-                Button {
-                    store.historyPool = cycle.pool
-                    store.historyPeriod = cycle.period
-                    store.selectedCycleID = cycle.id
-                    store.page = .quotaHistory
-                    store.openDashboard()
-                } label: {
-                    Text("\(Formatters.tokens(cycle.recordedTokens)) Token")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Palette.codex)
-                        .monospacedDigit()
-                }
-                .buttonStyle(.plain)
-                .help("本轮已记录 \(Formatters.integer(Int(cycle.recordedTokens))) Token · 查看本轮详情和上轮对比")
-                .layoutPriority(1)
-            }
-            Text("· \(cycle == nil ? resetLine(window) : window.shortCountdownText())")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .help(resetLine(window))
-            Spacer(minLength: 2)
-            Text(Formatters.percent(used, digits: 0))
-                .font(.system(size: 12.5, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(Palette.quota(used, base: Palette.codex))
-                .layoutPriority(1)
-        }
-        .lineLimit(1)
-    }
-
-    private func popoverOpenAISection(
-        rl: RateLimitSnapshot,
-        w: RateLimitWindowInfo,
-        qe: QuotaTokenEstimate?
-    ) -> some View {
-        let pct = w.effectiveUsedPercent()
-        let tint = Palette.quota(pct, base: Palette.codex)
-        return VStack(alignment: .leading, spacing: 8) {
-            companyHeaderRow(company: "OpenAI", product: "Codex", dotColor: Palette.codex, plan: rl.planType)
-
-            popoverNestedBlock(accentColor: tint) {
-                if let secondary = rl.secondary {
-                    codexWindowLine(secondary)
-                    InlineBar(ratio: secondary.effectiveUsedPercent() / 100,
-                              color: Palette.quota(secondary.effectiveUsedPercent()), height: 5.5)
-                }
-                codexWindowLine(w)
-                SplitQuotaBar(
-                    totalPercent: pct,
-                    localPercent: qe?.tokensPerPercent == nil ? nil : qe?.localUsedPercent,
-                    syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0,
-                    color: tint,
-                    height: 5.5
-                )
-                if let qe, let otherTok = qe.otherEstimatedTokens {
-                    let hasPace = w.weeklyPace() != nil
-                    HStack(spacing: 8) {
-                        HStack(spacing: 4) {
-                            Dot(color: tint, size: 5.5)
-                            Text("本机 \(Formatters.tokens(qe.localExactTokens))")
-                        }
-                        if qe.syncedPeersExactTokens > 0 {
-                            HStack(spacing: 4) {
-                                Dot(color: tint.opacity(0.62), size: 5.5)
-                                Text("同步 \(Formatters.tokens(qe.syncedPeersExactTokens))")
-                            }
-                        }
-                        if (qe.otherUsedPercent >= 1.0 && (!hasPace || qe.syncedPeersExactTokens == 0)) || qe.syncedPeersExactTokens == 0 {
-                            HStack(spacing: 4) {
-                                Dot(color: tint.opacity(0.28), size: 5.5)
-                                Text("\(qe.syncedPeersExactTokens > 0 ? "未同步" : "其他") ≈\(Formatters.tokens(otherTok))")
-                            }
-                        }
-                        Spacer(minLength: 4)
-                        if let pace = w.weeklyPace() {
-                            Text(pace.shortBadgeText)
-                                .foregroundStyle(Palette.pace(pace.level))
-                        } else if qe.syncedPeersExactTokens == 0, let rem = qe.remainingEstimatedTokens {
-                            Text("剩 ≈\(Formatters.tokens(rem))")
-                        }
+    private func windowButton(_ item: QuotaGroup.Window, pool: QuotaPool) -> some View {
+        let window = item.value, qe = item.estimate
+        let cycle = QuotaHistory.current(in: store.quotaCycles, pool: pool, window: window)
+        let total = cycle?.recordedTokens ?? ((qe?.localExactTokens ?? 0) + (qe?.syncedPeersExactTokens ?? 0))
+        let pct = window.effectiveUsedPercent()
+        let color = Palette.quota(pct, base: pool.tint)
+        let displayTotal = total > 0 && !window.isIdleFull()
+        let full = displayTotal ? "已记录 \(Formatters.integer(Int(total))) Token" : "暂无用量记录"
+        let sampled = cycle.map { "\n最后采样 \(Formatters.dateTimeShort.string(from: $0.lastObserved))" } ?? ""
+        let remaining = qe?.remainingEstimatedTokens.map { "\n预计剩余 \(Formatters.tokens($0)) Token" } ?? ""
+        return Button {
+            store.showQuota(pool, window: window, openWindow: true)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(window.limitTitle).font(.system(size: 12, weight: .medium))
+                    if displayTotal {
+                        Text("\(Formatters.tokens(total)) Token")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .layoutPriority(1)
+                    } else if window.isIdleFull(), let rem = qe?.remainingEstimatedTokens {
+                        Text("≈\(Formatters.tokens(rem)) Token").font(.callout)
                     }
-                    .font(.system(size: 10.5))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                } else if let qe, qe.localExactTokens + qe.syncedPeersExactTokens > 0 {
-                    Text("额度样本不足，暂不估算剩余 Token")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Text(window.shortCountdownText()).font(.caption).foregroundStyle(.secondary)
+                    Text(Formatters.percent(pct, digits: 0))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .frame(width: 38, alignment: .trailing)
                 }
+                .lineLimit(1).minimumScaleFactor(0.84).monospacedDigit()
+                SplitQuotaBar(totalPercent: pct, localPercent: qe?.tokensPerPercent == nil ? nil : qe?.localUsedPercent,
+                              syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0, color: color, height: 5)
             }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 5)
         }
-    }
-
-    private func popoverGoogleSection(
-        geminiRL: RateLimitSnapshot?,
-        gemini5hQE: QuotaTokenEstimate?,
-        geminiWeekQE: QuotaTokenEstimate?,
-        partnerRL: RateLimitSnapshot?,
-        partner5hQE: QuotaTokenEstimate?,
-        partnerWeekQE: QuotaTokenEstimate?
-    ) -> some View {
-        let plan = geminiRL?.planType ?? partnerRL?.planType ?? "Pro"
-        return VStack(alignment: .leading, spacing: 9) {
-            companyHeaderRow(company: "Google", product: "Antigravity", dotColor: Palette.agy, plan: plan)
-
-            if let gRL = geminiRL, gRL.primary != nil {
-                popoverNestedBlock(accentColor: Palette.agy) {
-                    Text("Gemini")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    if let pw = gRL.primary {
-                        compactWindowRow(window: pw, qe: gemini5hQE, baseColor: Palette.agy)
-                    }
-                    if let sw = gRL.secondary {
-                        compactWindowRow(window: sw, qe: geminiWeekQE, baseColor: Palette.agy)
-                    }
-                }
-            }
-
-            if let pRL = partnerRL, pRL.primary != nil {
-                let pPeak = pRL.peakEffectiveUsedPercent()
-                popoverNestedBlock(accentColor: Palette.quota(pPeak, base: Palette.partner)) {
-                    Text("Claude & GPT")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    if let pw = pRL.primary {
-                        compactWindowRow(window: pw, qe: partner5hQE, baseColor: Palette.partner)
-                    }
-                    if let sw = pRL.secondary {
-                        compactWindowRow(window: sw, qe: partnerWeekQE, baseColor: Palette.partner)
-                    }
-                }
-            }
-
-            if let tip = googleFailoverTip(geminiRL: geminiRL, partnerRL: partnerRL) {
-                HStack(spacing: 5) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Palette.agy)
-                    Text(tip)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .padding(.top, 2)
-            }
-        }
+        .buttonStyle(NavigationRowStyle())
+        .padding(.horizontal, -5)
+        .help("\(full)\(sampled)\(remaining)\n\(resetLine(window)) · 查看额度历史")
+        .accessibilityLabel("\(pool.name)，\(window.limitTitle)，\(full)，已用 \(Formatters.percent(pct))，\(window.shortCountdownText())")
     }
 
     private func googleFailoverTip(geminiRL: RateLimitSnapshot?, partnerRL: RateLimitSnapshot?) -> String? {
@@ -509,63 +396,6 @@ struct PopoverView: View {
             return "Gemini 接近上限，同账号 Claude & GPT 仅用 \(Int(pPeak.rounded()))% 可分流"
         }
         return nil
-    }
-
-    private func compactWindowRow(
-        window w: RateLimitWindowInfo,
-        qe: QuotaTokenEstimate?,
-        baseColor: Color
-    ) -> some View {
-        let pct = w.effectiveUsedPercent()
-        let tint = Palette.quota(pct, base: baseColor)
-        let isIdle = w.isIdleFull()
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Text(w.limitTitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                if isIdle, let rem = qe?.remainingEstimatedTokens, rem > 0 {
-                    let turnHint = qe?.estimatedRemainingTurns.map { " (\($0 >= 1 ? Formatters.turns($0) : ""))" } ?? ""
-                    Text("· 满额可用 ≈\(Formatters.tokens(rem))\(turnHint)")
-                        .font(.system(size: 10.5))
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                } else {
-                    if let qe, qe.localExactTokens > 0 {
-                        Text("· 本机 \(Formatters.tokens(qe.localExactTokens))")
-                            .font(.system(size: 10.5))
-                            .monospacedDigit()
-                            .foregroundStyle(.tertiary)
-                    }
-                    if let pace = w.weeklyPace(), pace.level == .fast || pace.level == .critical {
-                        Text("· \(pace.shortBadgeText)")
-                            .font(.system(size: 10.5))
-                            .monospacedDigit()
-                            .foregroundStyle(Palette.pace(pace.level))
-                            .lineLimit(1)
-                    } else {
-                        Text("· \(w.shortCountdownText())")
-                            .font(.system(size: 10.5))
-                            .monospacedDigit()
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 4)
-                Text(Formatters.percent(pct, digits: 0))
-                    .font(.system(size: 12, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(tint)
-            }
-            SplitQuotaBar(
-                totalPercent: pct,
-                localPercent: qe?.localUsedPercent,
-                syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0,
-                color: tint,
-                height: 5
-            )
-        }
     }
 
     private func resetLine(_ w: RateLimitWindowInfo) -> String {
@@ -591,7 +421,7 @@ struct PopoverView: View {
                     return "\(hb.rangeLabel) · \(Formatters.tokens(hb.total))"
                 }
                 if let pk = peakHr, pk.total > 0 {
-                    return "峰 \(pk.hourLabel) · \(Formatters.tokens(pk.total))"
+                    return "高峰 \(pk.hourLabel) · \(Formatters.tokens(pk.total))"
                 }
                 return Formatters.tokens(snap.today.totalTokens)
             } else {
@@ -602,17 +432,8 @@ struct PopoverView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                Picker("", selection: $store.popoverTrendScope) {
-                    Text("今日分时").tag(PopoverTrendScope.todayHourly)
-                    Text("近7天").tag(PopoverTrendScope.weekDaily)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.mini)
-                .frame(width: 112)
-
+                sectionLabel(isHourly ? "每小时用量" : "每日用量")
                 Spacer(minLength: 4)
-
                 if (isHourly && store.popoverPinnedHour != nil) || (!isHourly && store.popoverPinnedDay != nil) {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 8.5))
@@ -706,7 +527,7 @@ struct PopoverView: View {
                             )
                     }
                 }
-                .frame(height: 76)
+                .frame(height: 98)
             } else {
                 Chart {
                     ForEach(days) { d in
@@ -775,7 +596,7 @@ struct PopoverView: View {
                             )
                     }
                 }
-                .frame(height: 76)
+                .frame(height: 98)
             }
         }
         .onHover { inside in
@@ -789,12 +610,15 @@ struct PopoverView: View {
         let cx = snap.codexBucket.totalTokens, ag = snap.agyBucket.totalTokens
         let total = max(1, cx + ag)
         return VStack(alignment: .leading, spacing: 10) {
-            sectionLabel("近 30 天来源")
+            sectionLabel("用量占比")
             GeometryReader { geo in
                 HStack(spacing: 2) {
-                    Capsule().fill(Palette.codex)
-                        .frame(width: max(3, geo.size.width * CGFloat(cx) / CGFloat(total) - 1))
-                    Capsule().fill(Palette.agy)
+                    if cx > 0 {
+                        Capsule().fill(Palette.codex)
+                            .frame(width: max(1, (geo.size.width - (ag > 0 ? 2 : 0)) * CGFloat(cx) / CGFloat(total)))
+                    }
+                    if ag > 0 { Capsule().fill(Palette.agy) }
+                    if cx == 0 && ag == 0 { Capsule().fill(Color.primary.opacity(0.08)) }
                 }
             }
             .frame(height: 6)
@@ -825,19 +649,7 @@ struct PopoverView: View {
         let top = Array(activeList.prefix(4))
         let maxTok = Double(max(1, top.first?.totalTokens ?? 1))
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                sectionLabel(isToday ? "今日活跃项目" : "近 30 天项目")
-                Spacer()
-                Picker("", selection: $store.popoverProjectScope) {
-                    Text("今日").tag(PopoverProjectScope.today)
-                    Text("30天").tag(PopoverProjectScope.d30)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.mini)
-                .frame(width: 84)
-            }
-
+            sectionLabel("活跃项目")
             if top.isEmpty {
                 HStack {
                     Text(isToday ? "今日暂无项目调用" : "暂无项目数据")
@@ -881,36 +693,24 @@ struct PopoverView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 store.openDashboard()
             } label: {
-                Text("打开面板")
+                Label("打开主窗口", systemImage: "macwindow")
             }
             .buttonStyle(.plain)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(Palette.codex)
-
+            .foregroundStyle(Color.accentColor)
+            .help("打开主窗口 (⌥⌘T)")
             Spacer()
-
-            Button {
-                store.openSettingsFrontmost()
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 12))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("设置 (⌘,)")
-
+            iconButton("gearshape", help: "设置 (⌘,)") { store.openSettingsFrontmost() }
             Button("退出") { NSApp.terminate(nil) }
                 .buttonStyle(.plain)
-                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Color.primary.opacity(0.04))
+        .font(.callout.weight(.medium))
+        .padding(.horizontal, 19)
+        .frame(height: 47)
     }
 
     // MARK: Helpers
@@ -924,23 +724,26 @@ struct PopoverView: View {
     private func stat(_ value: String, _ label: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value)
-                .font(.system(size: 13, weight: .medium))
-                .monospacedDigit()
+                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
             Text(label)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .medium))
-                .frame(width: 24, height: 24)
+                .frame(width: 27, height: 27)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NavigationRowStyle())
         .foregroundStyle(.secondary)
+        .accessibilityLabel(help)
         .help(help)
     }
 }

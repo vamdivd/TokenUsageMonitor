@@ -1,0 +1,193 @@
+import SwiftUI
+
+extension QuotaPool {
+    var tint: Color {
+        switch self {
+        case .codex: return Palette.codex
+        case .gemini: return Palette.agy
+        case .partner: return Palette.partner
+        }
+    }
+}
+
+struct CurrentQuotas: View {
+    @ObservedObject var store: UsageStore
+    @ViewState private var expanded: Bool
+
+    init(store: UsageStore, expanded: Bool = false) {
+        self.store = store
+        self._expanded = ViewState(initialValue: expanded)
+    }
+
+    var body: some View {
+        let groups = store.quotaGroups
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                Text("当前额度").font(.cardTitle)
+                if (store.overview?.devices.count ?? 0) > 1 {
+                    Text("所有设备").font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !groups.isEmpty {
+                    Button {
+                        expanded.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(expanded ? "收起明细" : "用量明细")
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down").imageScale(.small)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+                Button {
+                    store.page = .quotaHistory
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("额度历史")
+                        Image(systemName: "chevron.right").imageScale(.small)
+                    }
+                }
+                .buttonStyle(.link)
+            }
+            if groups.isEmpty {
+                Label("暂未收到额度读数。使用 Codex 或启动 Antigravity 后，这里会显示可用窗口。", systemImage: "clock")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(groups) { group in
+                if group.id != groups.first?.id { Divider() }
+                HStack(alignment: .top, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Dot(color: group.pool.tint)
+                            Text(group.pool.name).font(.headline)
+                        }
+                        let plan = group.rate.planType
+                        if !plan.isEmpty && plan.lowercased() != "unknown" {
+                            Text(plan.uppercased()).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                .padding(.leading, 14)
+                        }
+                    }
+                    .padding(.top, 18)
+                    .frame(width: 119, alignment: .leading)
+
+                    ForEach(group.windows) { window in
+                        if window.id != group.windows.first?.id { Divider().frame(height: 56).padding(.top, 10) }
+                        windowView(window, pool: group.pool)
+                    }
+                }
+            }
+        }
+        .card()
+    }
+
+    private func windowView(_ item: QuotaGroup.Window, pool: QuotaPool) -> some View {
+        let w = item.value
+        let qe = item.estimate
+        let cycle = QuotaHistory.current(in: store.quotaCycles, pool: pool, window: w)
+        let used = w.effectiveUsedPercent()
+        let amount = cycle?.recordedTokens ?? ((qe?.localExactTokens ?? 0) + (qe?.syncedPeersExactTokens ?? 0))
+        let recorded = amount > 0 && !w.isIdleFull()
+        let reset = w.resetsAt.flatMap { $0 > Date() ? Formatters.dateTimeShort.string(from: $0) : nil }
+        let comparison = cycle?.changePercent.map { String(format: "%+.1f%%", $0) }
+        let summary = VStack(alignment: .leading, spacing: 3) {
+            Text(w.limitTitle).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            if recorded {
+                Text("\(Formatters.tokens(amount)) Token")
+                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+            } else {
+                Text(w.isIdleFull() ? "额度可用" : "未采到用量").font(.headline)
+            }
+            Text(w.shortCountdownText()).font(.callout).foregroundStyle(.secondary)
+        }
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.82)
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                store.showQuota(pool, window: w)
+            } label: {
+                HStack(spacing: 15) {
+                    QuotaRing(percent: used, localPercent: qe?.tokensPerPercent == nil ? nil : qe?.localUsedPercent,
+                              syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0,
+                              baseColor: pool.tint, lineWidth: 6, compact: true)
+                        .frame(width: 53, height: 53)
+                        .padding(.leading, 3)
+                    ViewThatFits(in: .horizontal) {
+                        if let comparison {
+                            HStack(spacing: 12) {
+                                summary.fixedSize()
+                                Spacer(minLength: 0)
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Text("估算满额较上轮").font(.caption).foregroundStyle(.secondary)
+                                    Text(comparison)
+                                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                        .monospacedDigit()
+                                        .foregroundStyle((cycle?.changePercent ?? 0) < 0 ? Palette.decrease : .primary)
+                                }
+                                .fixedSize()
+                            }
+                        }
+                        summary.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 76)
+            }
+            .buttonStyle(NavigationRowStyle())
+            .help((cycle.map { "最后采样 \(Formatters.dateTimeShort.string(from: $0.lastObserved))\n" } ?? "") +
+                  (recorded ? "已记录 \(Formatters.integer(Int(amount))) Token\n" : "") +
+                  (reset.map { "重置时间 \($0)\n" } ?? "") +
+                  (cycle.map { $0.comparisonNote + "\n" } ?? "") + "查看\(pool.name)额度历史")
+            .accessibilityLabel("\(pool.name)，\(w.limitTitle)，已用 \(Formatters.percent(used))，" +
+                (recorded ? "已记录 \(amount) Token，" : "") + w.shortCountdownText() +
+                (comparison.map { "，估算满额较上轮 \($0)" } ?? ""))
+            if expanded {
+                detail(item, cycle: cycle, reset: reset)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func detail(_ item: QuotaGroup.Window, cycle: QuotaCycle?, reset: String?) -> some View {
+        let qe = item.estimate
+        let local = cycle?.localTokens ?? qe?.localExactTokens
+        let synced = cycle?.peerTokens ?? qe?.syncedPeersExactTokens
+        return VStack(alignment: .leading, spacing: 5) {
+            if let local {
+                metric("本机记录", local, pct: qe?.tokensPerPercent == nil ? nil : qe?.localUsedPercent)
+            }
+            if let synced, synced > 0 {
+                metric("已同步设备", synced, pct: qe?.tokensPerPercent == nil ? nil : qe?.syncedPeersUsedPercent)
+            }
+            if let other = qe?.otherEstimatedTokens, other > 0 {
+                metric("其他用量", other, pct: qe?.otherUsedPercent, approximate: true)
+            }
+            if let remaining = qe?.remainingEstimatedTokens {
+                let turns = qe?.estimatedRemainingTurns.map { " · \(Formatters.turns($0))" } ?? ""
+                LabeledContent("剩余估算", value: "≈\(Formatters.tokens(remaining))\(turns)")
+            }
+            if let capacity = cycle?.estimatedCapacity {
+                LabeledContent("满额估算", value: "≈\(Formatters.tokens(capacity))")
+            }
+            if let cycle {
+                if let change = cycle.changePercent {
+                    LabeledContent("满额较上轮", value: String(format: "%+.1f%%", change))
+                }
+                LabeledContent("最后采样", value: Formatters.dateTimeShort.string(from: cycle.lastObserved))
+            }
+            if let reset { LabeledContent("重置时间", value: reset) }
+            if let pace = item.value.weeklyPace() {
+                Text(pace.summaryText).foregroundStyle(Palette.pace(pace.level)).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.callout).monospacedDigit().padding(.horizontal, 10)
+    }
+
+    private func metric(_ label: String, _ amount: Int64, pct: Double?, approximate: Bool = false) -> some View {
+        let note = pct.map { " · \(Formatters.percent($0))" } ?? ""
+        return LabeledContent(label, value: (approximate ? "≈" : "") + Formatters.tokens(amount) + note)
+            .help("\(Formatters.integer(Int(amount))) Token")
+    }
+}

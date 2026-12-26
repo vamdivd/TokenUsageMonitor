@@ -318,3 +318,56 @@ extension ArraySlice where Element == UsageEvent {
         self[firstAfter(from, inclusive: true)..<firstAfter(to, inclusive: true)]
     }
 }
+
+/// Use the duration from each reading. Some plans report only one window,
+/// and the weekly window can arrive in the primary slot.
+struct QuotaGroup: Identifiable {
+    let pool: QuotaPool
+    let rate: RateLimitSnapshot
+    let primary: QuotaTokenEstimate?
+    let secondary: QuotaTokenEstimate?
+    var id: QuotaPool { pool }
+    var missingWindow: RateLimitWindowInfo? = nil
+
+    struct Window: Identifiable {
+        let value: RateLimitWindowInfo
+        let estimate: QuotaTokenEstimate?
+        var id: Int { value.windowMinutes }
+    }
+
+    var windows: [Window] {
+        var values: [Window] = []
+        if let p = rate.primary { values.append(Window(value: p, estimate: primary)) }
+        if let s = rate.secondary, s.windowMinutes != rate.primary?.windowMinutes {
+            values.append(Window(value: s, estimate: secondary))
+        }
+        if let missingWindow { values.append(Window(value: missingWindow, estimate: nil)) }
+        return values.sorted { $0.id < $1.id }
+    }
+
+    static func available(_ snapshot: DashboardSnapshot, cycles: [QuotaCycle], now: Date = Date()) -> [Self] {
+        let groups = [
+            snapshot.rateLimit.map { Self(pool: .codex, rate: $0, primary: snapshot.quotaEstimate, secondary: nil) },
+            snapshot.agyRateLimit.map { Self(pool: .gemini, rate: $0, primary: snapshot.agyQuotaEstimate,
+                                              secondary: snapshot.agyWeeklyQuotaEstimate) },
+            snapshot.agyPartnerRateLimit.map { Self(pool: .partner, rate: $0, primary: snapshot.agyPartnerQuotaEstimate,
+                                                     secondary: snapshot.agyPartnerWeeklyEstimate) }
+        ]
+        return groups.compactMap { $0 }.map { group in
+            var result = group
+            let plan = group.rate.planType.lowercased()
+            // A poll can report just one of two independent windows. The missing
+            // window is display-only. Do not publish it with a new timestamp.
+            guard group.pool == .codex, group.windows.count == 1,
+                  let minutes = group.windows.first?.id, QuotaPeriod(rawValue: minutes) != nil,
+                  !["", "unknown", "未知", "混合"].contains(plan),
+                  let current = cycles.first(where: {
+                      $0.pool == group.pool && $0.plan.lowercased() == plan &&
+                      $0.period.rawValue != minutes && $0.start <= now && $0.end > now && !$0.endedEarly
+                  }) else { return result }
+            result.missingWindow = RateLimitWindowInfo(usedPercent: current.lastPercent,
+                                                       windowMinutes: current.period.rawValue, resetsAt: current.reset)
+            return result
+        }.filter { !$0.windows.isEmpty }
+    }
+}

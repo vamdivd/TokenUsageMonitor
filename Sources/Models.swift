@@ -75,6 +75,10 @@ enum DockVisibilityMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum PopoverPane: String, CaseIterable {
+    case trend = "趋势", sources = "来源", projects = "项目"
+}
+
 enum PopoverProjectScope: String, CaseIterable, Identifiable {
     case today = "today"
     case d30 = "30d"

@@ -138,6 +138,22 @@ import SQLite3
         let rows = history(raw)
         expect(rows.count == 2 && rows.allSatisfy { $0.recordedTokens == 300 }, "dual history without double counting")
         expect(history(UsageCollectorEngine().scan()).map(\.recordedTokens) == [300, 300], "disk cache round-trip")
+        let summary = engine.aggregate(raw, daysWindow: .d30, providerFilter: .all, search: "")
+        let groups = QuotaGroup.available(summary, cycles: rows, now: now)
+        expect(groups.count == 1 && groups.first?.windows.map(\.id) == [300, 10080], "sort windows without duplicates")
+        let weeklyPoll = #"{"type":"event_msg","timestamp":\#(t+140),"payload":{"type":"token_count","rate_limits":{"plan_type":"pro","secondary":{"used_percent":42,"window_minutes":10080,"resets_at":\#(t+600000)}}}}"#
+        try (text + "\n" + weeklyPoll).write(to: f, atomically: true, encoding: .utf8)
+        let update = engine.scan()
+        let latest = engine.aggregate(update, daysWindow: .d30, providerFilter: .all, search: "")
+        let shown = QuotaGroup.available(latest, cycles: history(update), now: now)
+        expect(shown[0].windows.map(\.value.usedPercent) == [25, 42], "weekly-only poll keeps valid five-hour reading")
+        expect(shown[0].windows.first?.estimate == nil && update.rateLimit?.secondary == nil,
+               "do not transfer weekly estimates or rewrite the underlying observations")
+        let expired = QuotaGroup.available(latest, cycles: history(update), now: now.addingTimeInterval(18000))
+        expect(expired[0].windows.map(\.id) == [10080], "expired historical observations excluded")
+        let changed = history(scan([], [reading(now.addingTimeInterval(-1000), 100, 45, plan: "plus", period: .fiveHours)]))
+        expect(QuotaGroup.available(latest, cycles: changed, now: now)[0].windows.map(\.id) == [10080],
+               "do not restore a different plan's quota")
     }
 
     static func checkIncrementalScan() throws {
