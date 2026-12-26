@@ -206,7 +206,7 @@ struct SidebarView: View {
                             } else {
                                 Image(systemName: store.updateStatusIsError ? "exclamationmark.triangle.fill" : "arrow.down.circle.fill")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(store.updateStatusIsError ? Color(nsColor: .systemRed) : Palette.codex)
+                                    .foregroundStyle(store.updateStatusIsError ? Color(nsColor: .systemRed) : Palette.action)
                             }
                             Text(store.isUpdatingApp
                                  ? "正在升级 v\(upd.version)…"
@@ -233,16 +233,17 @@ struct SidebarView: View {
                 .padding(.vertical, 7)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(store.updateStatusIsError ? Color(nsColor: .systemRed).opacity(0.09) : Palette.codex.opacity(0.12))
+                        .fill(store.updateStatusIsError ? Color(nsColor: .systemRed).opacity(0.09) : Palette.action.opacity(0.12))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(store.updateStatusIsError ? Color(nsColor: .systemRed).opacity(0.30) : Palette.codex.opacity(0.25))
+                        .strokeBorder(store.updateStatusIsError ? Color(nsColor: .systemRed).opacity(0.30) : Palette.action.opacity(0.25))
                 )
             }
 
             if !groups.isEmpty {
-                VStack(alignment: .leading, spacing: 11) {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text("已用额度").font(.caption.weight(.medium)).foregroundStyle(muted)
                     ForEach(groups) { group in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
@@ -427,13 +428,13 @@ struct OverviewContent: View {
                 emptyOverview
                 CurrentQuotas(store: store)
             } else {
+                CurrentQuotas(store: store)
                 VStack(alignment: .leading, spacing: 17) {
                     metrics
                     Divider()
                     dailyCard
                 }
                 .card(padding: 20)
-                CurrentQuotas(store: store)
                 HStack(alignment: .top, spacing: 16) {
                     sourceCard
                     if store.daysWindow == .d1 {
@@ -477,7 +478,7 @@ struct OverviewContent: View {
         let today = store.daysWindow == .d1
         let peak = snap.hourly.max(by: { $0.total < $1.total })
         return HStack(spacing: 18) {
-            UsageMetric(title: store.daysWindow.longLabel + "用量", symbol: "chart.bar.fill", color: Palette.codex,
+            UsageMetric(title: store.daysWindow.longLabel + "用量", symbol: "chart.bar.fill", color: Palette.action,
                         value: Formatters.tokens(s.totalTokens),
                         caption: "\(Formatters.integer(s.calls)) 次调用 · \(Formatters.integer(snap.matchedSessions)) 个会话",
                         isPrimary: true)
@@ -660,7 +661,7 @@ struct OverviewContent: View {
                             if isPinned {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 9.5))
-                                    .foregroundStyle(Palette.codex)
+                                    .foregroundStyle(Palette.action)
                             }
                             Text("\(hb.rangeLabel) · \(Formatters.tokens(hb.total))")
                                 .font(.system(size: 11.5, weight: .medium))
@@ -686,15 +687,15 @@ struct OverviewContent: View {
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3.5)
-                        .background(Capsule().fill(isPinned ? Palette.codex.opacity(0.12) : Color.primary.opacity(0.06)))
-                        .overlay(Capsule().strokeBorder(isPinned ? Palette.codex.opacity(0.28) : Color.clear))
+                        .background(Capsule().fill(isPinned ? Palette.action.opacity(0.12) : Color.primary.opacity(0.06)))
+                        .overlay(Capsule().strokeBorder(isPinned ? Palette.action.opacity(0.28) : Color.clear))
                     } else if !isTodayMode, let p = headerDayPoint, (store.pinnedDay != nil || p.bucket.totalTokens > 0) {
                         let isPinned = store.pinnedDay.map { Formatters.calendarUTC8.isDate($0, inSameDayAs: p.date) } ?? false
                         HStack(spacing: 6) {
                             if isPinned {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 9.5))
-                                    .foregroundStyle(Palette.codex)
+                                    .foregroundStyle(Palette.action)
                             }
                             Text("\(Formatters.monthDay.string(from: p.date)) · \(Formatters.tokens(p.bucket.totalTokens))")
                                 .font(.system(size: 11.5, weight: .medium))
@@ -720,8 +721,8 @@ struct OverviewContent: View {
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3.5)
-                        .background(Capsule().fill(isPinned ? Palette.codex.opacity(0.12) : Color.primary.opacity(0.06)))
-                        .overlay(Capsule().strokeBorder(isPinned ? Palette.codex.opacity(0.28) : Color.clear))
+                        .background(Capsule().fill(isPinned ? Palette.action.opacity(0.12) : Color.primary.opacity(0.06)))
+                        .overlay(Capsule().strokeBorder(isPinned ? Palette.action.opacity(0.28) : Color.clear))
                     } else {
                         ForEach(Array(zip(cfg.domain, cfg.range)), id: \.0) { name, color in
                             LegendItem(title: name, color: color)
@@ -756,7 +757,7 @@ struct OverviewContent: View {
                     }
                     if let hb = activeTip, hb.total > 0 || store.pinnedHour == hb.hour {
                         RuleMark(x: .value("小时", String(hb.hour)))
-                            .foregroundStyle(Palette.codex.opacity(0.32))
+                            .foregroundStyle(Palette.action.opacity(0.32))
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
                     }
                 }
@@ -868,7 +869,7 @@ struct OverviewContent: View {
                     }
                     if let p = activeDayTip, p.bucket.totalTokens > 0 || (store.pinnedDay.map { Formatters.calendarUTC8.isDate($0, inSameDayAs: p.date) } ?? false) {
                         RuleMark(x: .value("日期", p.date, unit: .day))
-                            .foregroundStyle(Palette.codex.opacity(0.32))
+                            .foregroundStyle(Palette.action.opacity(0.32))
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
                     }
                 }
@@ -1264,7 +1265,7 @@ struct HourTooltip: View {
                         Text("已锁定")
                             .font(.system(size: 9.5, weight: .medium))
                     }
-                    .foregroundStyle(Palette.codex)
+                    .foregroundStyle(Palette.action)
                 }
             }
             Text(Formatters.tokens(bin.total))
@@ -1297,7 +1298,7 @@ struct HourTooltip: View {
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.regularMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(isPinned ? Palette.codex.opacity(0.35) : Color.primary.opacity(0.10)))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(isPinned ? Palette.action.opacity(0.35) : Color.primary.opacity(0.10)))
         .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
     }
 
@@ -1330,7 +1331,7 @@ struct DayTooltip: View {
                         Text("已锁定")
                             .font(.system(size: 9.5, weight: .medium))
                     }
-                    .foregroundStyle(Palette.codex)
+                    .foregroundStyle(Palette.action)
                 }
             }
             Text(Formatters.tokens(point.bucket.totalTokens))
@@ -1363,7 +1364,7 @@ struct DayTooltip: View {
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.regularMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(isPinned ? Palette.codex.opacity(0.35) : Color.primary.opacity(0.10)))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(isPinned ? Palette.action.opacity(0.35) : Color.primary.opacity(0.10)))
         .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
     }
 
@@ -1494,7 +1495,7 @@ struct SessionsPage: View {
                 HStack(spacing: 8) {
                     if hasDrillFilter {
                         Image(systemName: "line.3.horizontal.decrease.circle.fill")
-                            .foregroundStyle(Palette.codex)
+                            .foregroundStyle(Palette.action)
                             .font(.system(size: 12))
                         Text("筛选")
                             .font(.system(size: 12))
@@ -1544,14 +1545,14 @@ struct SessionsPage: View {
                                     .font(.system(size: 11.5, weight: store.hideAutomatedSessions ? .semibold : .regular))
                                     .monospacedDigit()
                             }
-                            .foregroundStyle(store.hideAutomatedSessions ? Palette.codex : .secondary)
+                            .foregroundStyle(store.hideAutomatedSessions ? Palette.action : .secondary)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 3.5)
                             .background(
-                                Capsule().fill(store.hideAutomatedSessions ? Palette.codex.opacity(0.12) : Color.primary.opacity(0.05))
+                                Capsule().fill(store.hideAutomatedSessions ? Palette.action.opacity(0.12) : Color.primary.opacity(0.05))
                             )
                             .overlay(
-                                Capsule().strokeBorder(store.hideAutomatedSessions ? Palette.codex.opacity(0.28) : Color.primary.opacity(0.08))
+                                Capsule().strokeBorder(store.hideAutomatedSessions ? Palette.action.opacity(0.28) : Color.primary.opacity(0.08))
                             )
                         }
                         .buttonStyle(.plain)

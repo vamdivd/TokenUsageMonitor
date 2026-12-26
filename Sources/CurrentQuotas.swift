@@ -23,7 +23,7 @@ struct CurrentQuotas: View {
         let groups = store.quotaGroups
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
-                Text("当前额度").font(.cardTitle)
+                Text("剩余额度").font(.cardTitle)
                 if (store.overview?.devices.count ?? 0) > 1 {
                     Text("所有设备").font(.callout).foregroundStyle(.secondary)
                 }
@@ -50,6 +50,13 @@ struct CurrentQuotas: View {
                 }
                 .buttonStyle(.link)
             }
+            ProgressNotice(store: store)
+            if groups.isEmpty {
+                Label("暂未收到额度读数。使用 Codex 或启动 Antigravity 后，这里会显示可用窗口。", systemImage: "clock")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                QuotaBoard(store: store)
+            }
             if let today = store.todayCodexSpeed {
                 HStack(spacing: 12) {
                     Image(systemName: "bolt.fill").foregroundStyle(Palette.codex)
@@ -66,31 +73,29 @@ struct CurrentQuotas: View {
                 .background(Palette.codex.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
                 .help("今日 00:00 起 · 快速 \(today.fastCalls) / \(today.calls) 次 · 按原始 Token 计算快速占比。\(today.rule)")
             }
-            ProgressNotice(store: store)
-            if groups.isEmpty {
-                Label("暂未收到额度读数。使用 Codex 或启动 Antigravity 后，这里会显示可用窗口。", systemImage: "clock")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            ForEach(groups) { group in
-                if group.id != groups.first?.id { Divider() }
-                HStack(alignment: .top, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            Dot(color: group.pool.tint)
-                            Text(group.pool.name).font(.headline)
+            if expanded && !groups.isEmpty {
+                Text("各周期已用额度").font(.headline).padding(.top, 3)
+                ForEach(groups) { group in
+                    if group.id != groups.first?.id { Divider() }
+                    HStack(alignment: .top, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Dot(color: group.pool.tint)
+                                Text(group.pool.name).font(.headline)
+                            }
+                            let plan = group.rate.planType
+                            if !plan.isEmpty && plan.lowercased() != "unknown" {
+                                Text(plan.uppercased()).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                    .padding(.leading, 14)
+                            }
                         }
-                        let plan = group.rate.planType
-                        if !plan.isEmpty && plan.lowercased() != "unknown" {
-                            Text(plan.uppercased()).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                                .padding(.leading, 14)
-                        }
-                    }
-                    .padding(.top, 18)
-                    .frame(width: 119, alignment: .leading)
+                        .padding(.top, 18)
+                        .frame(width: 119, alignment: .leading)
 
-                    ForEach(group.windows) { window in
-                        if window.id != group.windows.first?.id { Divider().frame(height: 56).padding(.top, 10) }
-                        windowView(window, pool: group.pool)
+                        ForEach(group.windows) { window in
+                            if window.id != group.windows.first?.id { Divider().frame(height: 56).padding(.top, 10) }
+                            windowView(window, pool: group.pool)
+                        }
                     }
                 }
             }
@@ -178,9 +183,7 @@ struct CurrentQuotas: View {
                 .monospacedDigit().font(.callout).lineLimit(1).minimumScaleFactor(0.77)
                 .padding(.horizontal, 9).help(speed.rule + "。按本轮本机原始 Token 计算快速占比。")
             }
-            if expanded {
-                detail(item, cycle: cycle, reset: reset)
-            }
+            detail(item, cycle: cycle, reset: reset)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

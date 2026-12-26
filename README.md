@@ -2,6 +2,15 @@
 
 原生 SwiftUI + Swift Charts macOS 菜单栏与桌面应用，支持统一监控 **OpenAI（Codex 含历史归档）** 与 **Google（Antigravity 桌面端 + CLI）** 的本机及多机共享 Token 消耗、账号额度周期与会话上下文诊断。
 
+## v1.11.0 · 剩余额度与重置日历
+
+菜单栏的「剩余额度」和主窗口概览共用同一组读数，跟随 macOS 深浅外观。点按对应的 5h 或 7d 行可以打开额度历史。
+
+- **读表盘**　上弧代表 5 小时，下弧代表 7 天。彩色外弧和百分比显示剩余额度，内弧和倒计时显示到下次重置还剩多少时间。剩余不超过 20% 时变为橙色，不超过 10% 时变为红色。缺少读数时显示「—」。
+- **切换额度池**　点按 Antigravity 下方的模型组名称可以切换 Gemini 和 Claude & GPT。两个窗口的选择同步变化，两组额度独立计算。
+- **查看重置时间**　日历按北京时间、周一至周日排列。中性色点标出今天，彩色点标出有明确时间的下一次周重置，月底自动显示相邻月份的日期。点击标记或图例打开对应历史。如果同一天有两组重置，点日期后可选择额度池。Google 空闲时滚动的零用量窗口显示「待用」。
+- **查看用量**　点菜单栏的「用量明细」或底部的今日 Token 可查看各周期已用比例、趋势、来源和项目。主窗口展开「用量明细」可查看各周期的已记录 Token、速度折算及多机明细。原有的同进度对比和提醒规则保持不变。
+
 ## v1.10.0 · 快速模式与额度折算
 
 概览分别显示今天和当前额度周期的本机原始 Token、快速模式占比和折算用量。每天按北京时间 00:00 切换，周和 5 小时窗口分别按服务端重置时间切换。按 ⌘2 打开「额度历史」，点选进度点可核对本轮和对照轮，图表支持「折算用量 / 原始 Token」与「含缓存 / 去缓存」。下方周期明细包含未从 0% 开始采样的轮次。
@@ -90,6 +99,9 @@ Sources/
   QuotaProgress.swift     # 本机进度采样、历史中位数和下降信号
   ProgressComparisonView.swift  # 同进度对比卡片与应用内提醒
   CurrentQuotas.swift     # 当前额度窗口与可展开的用量明细
+  QuotaBoardData.swift    # 剩余比例、倒计时和跨月日期
+  QuotaBoard.swift        # 共享额度卡片布局与每周重置日历
+  QuotaDialView.swift     # 服务标识、双弧表盘与额度池切换
   UsageCollector.swift    # 只读解析 Codex / Antigravity 日志与额度接口
   SessionCache.swift      # 逐日志 SQLite 缓存与 Codex 续读状态
   UsageStore.swift        # 状态管理、定时刷新、下钻与同步/升级编排
@@ -137,7 +149,7 @@ bash scripts/package_dmg.sh
 # 输出全部本机额度历史。添加 --with-cached-peers 后纳入本地同伴缓存，不请求 Gist
 dist/TokenUsageMonitor.app/Contents/MacOS/TokenUsageMonitor --quota-history --with-cached-peers
 
-# 渲染额度历史页面
+# 渲染额度历史与概览。有额度数据时同时输出 quota-board.png
 dist/TokenUsageMonitor.app/Contents/MacOS/TokenUsageMonitor --snapshot-quota /tmp/quota-shots
 
 # 离线测试使用临时目录、模拟日志和模拟 GitHub 响应，需要 Python 3.8+

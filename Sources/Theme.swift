@@ -4,9 +4,23 @@ import AppKit
 // MARK: - Palette
 
 enum Palette {
-    static let codex = Color(nsColor: .systemBlue)
-    static let agy = Color(nsColor: .systemMint)
-    static let partner = Color(nsColor: .systemPurple)
+    private static func accent(_ light: NSColor, _ dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        })
+    }
+
+    static let codex = accent(
+        NSColor(srgbRed: 0, green: 0.44, blue: 0.26, alpha: 1),
+        NSColor(srgbRed: 0.32, green: 0.93, blue: 0.64, alpha: 1))
+    static let agy = accent(
+        NSColor(srgbRed: 0, green: 0.36, blue: 0.73, alpha: 1),
+        NSColor(srgbRed: 0.36, green: 0.71, blue: 1, alpha: 1))
+    static let partner = accent(
+        NSColor(srgbRed: 0.44, green: 0.20, blue: 0.75, alpha: 1),
+        NSColor(srgbRed: 0.78, green: 0.65, blue: 1, alpha: 1))
+
+    static let action = Color(nsColor: .systemBlue)
     // System orange is intended for graphics. Give small changes stronger text contrast.
     static let decrease = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua

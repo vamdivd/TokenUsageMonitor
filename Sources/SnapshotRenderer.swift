@@ -47,6 +47,10 @@ enum SnapshotRenderer {
         let id = UserDefaults.standard.string(forKey: "syncDeviceId") ?? store.localDeviceId
         let peers = withPeers ? GistSyncService.loadCachedPeers(excludingDeviceId: id) : []
         store.loadSynchronously(simulatedPeers: peers)
+        if !store.quotaGroups.isEmpty {
+            render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
+                   width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/quota-board.png")
+        }
         render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
                width: 860, height: nil, dark: false, path: "\(outDir)/quota-overview.png")
         store.page = .quotaHistory
@@ -76,6 +80,19 @@ enum SnapshotRenderer {
             render(OverviewContent(store: store).padding(22).background(Palette.canvas), width: 1010, height: nil, dark: dark, path: "\(outDir)/overview-\(tag).png")
         }
 
+        render(PopoverView(store: store, usage: true), width: PopoverView.width, height: nil, dark: true,
+               path: "\(outDir)/popover-trend.png")
+        store.boardGooglePool = .partner
+        render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
+               width: 695, height: nil, dark: true, path: "\(outDir)/quotas-partner-small.png")
+        store.boardGooglePool = .gemini
+
+        // Built-in fixture with a weekly-only Codex plan and two resets on the same date.
+        let overlapping = UsageStore(autoStart: false)
+        overlapping.overview = .placeholder
+        render(QuotaBoard(store: overlapping, compact: true).padding(13).background(Palette.canvas),
+               width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/quotas-same-day.png")
+
         // Render Today (`今日`) 24-hour intraday Overview with Peak Hour Pinned (verifies non-overlapping side tooltip & pinned header button!)
         store.daysWindow = .d1
         store.reaggregateSynchronously()
@@ -97,9 +114,9 @@ enum SnapshotRenderer {
         render(CurrentQuotas(store: store, expanded: true).padding(22).background(Palette.canvas),
                width: 725, height: nil, dark: false, path: "\(outDir)/quotas-expanded.png")
         store.popoverPane = .projects
-        render(PopoverView(store: store), width: PopoverView.width, height: nil, dark: false, path: "\(outDir)/popover-projects.png")
+        render(PopoverView(store: store, usage: true), width: PopoverView.width, height: nil, dark: false, path: "\(outDir)/popover-projects.png")
         store.popoverPane = .sources
-        render(PopoverView(store: store), width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/popover-sources.png")
+        render(PopoverView(store: store, usage: true), width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/popover-sources.png")
         store.popoverPane = .trend
         store.page = .quotaHistory
         render(DashboardView(store: store), width: 1000, height: 660, dark: false, path: "\(outDir)/history-small.png")

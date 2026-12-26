@@ -97,7 +97,21 @@ struct PopoverView: View {
 
     private var snap: DashboardSnapshot { store.overview ?? .placeholder }
 
-    static let width: CGFloat = 364
+    static let width: CGFloat = 420
+    @ViewState private var usage = false
+    @Environment(\.colorScheme) private var scheme
+
+    init(store: UsageStore, usage: Bool = false) {
+        self.store = store
+        _usage = ViewState(initialValue: usage)
+    }
+
+    private var background: some View {
+        let dark = scheme == .dark
+        return LinearGradient(colors: dark
+            ? [Color(red: 0.135, green: 0.141, blue: 0.164), Color(red: 0.044, green: 0.046, blue: 0.06)]
+            : [Color(white: 0.98), Palette.canvas], startPoint: .top, endPoint: .bottom)
+    }
 
     var body: some View {
         let maxHeight = max(380, (NSScreen.main?.visibleFrame.height ?? 850) - 48)
@@ -112,7 +126,7 @@ struct PopoverView: View {
         .frame(width: Self.width)
         .frame(maxHeight: maxHeight)
         .fixedSize(horizontal: false, vertical: true)
-        .background(Palette.canvas)
+        .background(background)
         .redacted(reason: store.overview == nil ? .placeholder : [])
         .environment(\.locale, Locale(identifier: "zh_CN"))
         .background(
@@ -134,25 +148,38 @@ struct PopoverView: View {
 
     private var content: some View {
         let groups = store.quotaGroups
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 11) {
             header
             if let update = store.availableUpdate {
                 updateBanner(update)
             } else if let version = store.upgradedToastVersion {
                 upgradedToastBanner(version)
             }
-            hero
             ProgressNotice(store: store, compact: true)
+            if usage || groups.isEmpty {
+                details(groups)
+            } else {
+                QuotaBoard(store: store, compact: true)
+            }
+            if let hint = googleFailoverTip(geminiRL: snap.agyRateLimit, partnerRL: snap.agyPartnerRateLimit) {
+                Label(hint, systemImage: "arrow.triangle.branch")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 13).padding(.vertical, 12)
+    }
+
+    private func details(_ groups: [QuotaGroup]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            hero
             if !groups.isEmpty {
                 VStack(spacing: 10) {
+                    Text("各周期已用额度").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     ForEach(groups) { group in
                         if group.id != groups.first?.id { Divider() }
                         quotaPanel(group)
-                    }
-                    if let hint = googleFailoverTip(geminiRL: snap.agyRateLimit, partnerRL: snap.agyPartnerRateLimit) {
-                        Label(hint, systemImage: "arrow.triangle.branch")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .card(padding: 14)
@@ -191,14 +218,21 @@ struct PopoverView: View {
             .frame(maxWidth: .infinity, minHeight: 126, alignment: .topLeading)
             .padding(.horizontal, 2)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 15)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 3)
     }
 
     private var header: some View {
         HStack(spacing: 5) {
-            Text("今日用量").font(.headline)
+            if store.quotaGroups.isEmpty {
+                Text("今日用量").font(.headline)
+            } else {
+                Picker("菜单栏内容", selection: $usage) {
+                    Text("剩余额度").tag(false)
+                    Text("用量明细").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            Spacer(minLength: 0)
             if let overview = store.overview {
                 Text(Formatters.timeOnly.string(from: overview.generatedAt) + " 更新")
                     .font(.caption).foregroundStyle(.secondary)
@@ -206,7 +240,6 @@ struct PopoverView: View {
                     Text("· \(overview.devices.count) 台设备").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Spacer()
             iconButton("arrow.clockwise", help: "刷新用量") { store.refreshAndSync() }
                 .disabled(store.isRefreshing || store.isSyncingGist)
                 .rotationEffect(.degrees(store.isRefreshing ? 180 : 0))
@@ -224,7 +257,7 @@ struct PopoverView: View {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 13))
-                    .foregroundStyle(Palette.codex)
+                    .foregroundStyle(Palette.action)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("发现新版本 v\(upd.version)")
                         .font(.system(size: 12, weight: .semibold))
@@ -259,11 +292,11 @@ struct PopoverView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Palette.codex.opacity(0.10))
+                .fill(Palette.action.opacity(0.10))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Palette.codex.opacity(0.24), lineWidth: 1)
+                .strokeBorder(Palette.action.opacity(0.24), lineWidth: 1)
         )
     }
 
@@ -438,7 +471,7 @@ struct PopoverView: View {
                 if (isHourly && store.popoverPinnedHour != nil) || (!isHourly && store.popoverPinnedDay != nil) {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 8.5))
-                        .foregroundStyle(Palette.codex)
+                        .foregroundStyle(Palette.action)
                 }
 
                 Text(headerValue)
@@ -695,6 +728,21 @@ struct PopoverView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
+            if !usage && !store.quotaGroups.isEmpty {
+                Button { usage = true } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chart.bar.fill")
+                        Text("今日")
+                        Text(Formatters.tokens(snap.today.totalTokens) + " Token")
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .monospacedDigit().foregroundStyle(.primary)
+                    }
+                    .padding(.vertical, 5)
+                }
+                .buttonStyle(NavigationRowStyle())
+                .help("查看今日用量、各周期 Token 和趋势")
+            }
+            Spacer()
             Button {
                 store.openDashboard()
             } label: {
@@ -703,15 +751,14 @@ struct PopoverView: View {
             .buttonStyle(.plain)
             .foregroundStyle(Color.accentColor)
             .help("打开主窗口 (⌥⌘T)")
-            Spacer()
             iconButton("gearshape", help: "设置（Command + 逗号）") { store.openSettingsFrontmost() }
             Button("退出") { NSApp.terminate(nil) }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
         }
         .font(.callout.weight(.medium))
-        .padding(.horizontal, 19)
-        .frame(height: 47)
+        .padding(.horizontal, 17)
+        .frame(height: 43)
     }
 
     // MARK: Helpers

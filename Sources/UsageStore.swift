@@ -60,6 +60,7 @@ final class UsageStore: ObservableObject {
     // UI state shared by windows and the menu bar.
     @Published var page: SidebarPage? = .overview
     @Published var chartMode: ChartStackMode = .provider
+    @Published var boardGooglePool: QuotaPool = .gemini
     @Published var popoverPane: PopoverPane = .trend
     @Published var popoverProjectScope: PopoverProjectScope = .today
     @Published var popoverTrendScope: PopoverTrendScope = .todayHourly {
