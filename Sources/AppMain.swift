@@ -101,6 +101,23 @@ enum Entry {
     static func main() {
         let args = CommandLine.arguments
 
+        if args.contains("--quota-history") {
+            let engine = UsageCollectorEngine()
+            let local = engine.scan()
+            let id = UserDefaults.standard.string(forKey: "syncDeviceId") ?? "local"
+            let peers = args.contains("--with-cached-peers") ? GistSyncService.loadCachedPeers(excludingDeviceId: id) : []
+            let merged = engine.mergeWithPeers(localScan: local, localDeviceId: id, localDeviceName: "本机", peers: peers)
+            do {
+                let data = try QuotaHistory.export(QuotaHistory.cycles(local: local, merged: merged))
+                FileHandle.standardOutput.write(data)
+                print()
+            } catch {
+                fputs("额度历史导出失败。\n", stderr)
+                exit(1)
+            }
+            return
+        }
+
         if args.contains("--verify-cli") {
             let engine = UsageCollectorEngine()
             let scan1 = engine.scan()
@@ -135,6 +152,13 @@ enum Entry {
             ]
             if let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys]) {
                 print(String(data: data, encoding: .utf8) ?? "")
+            }
+            return
+        }
+
+        if let i = args.firstIndex(of: "--snapshot-quota"), i + 1 < args.count {
+            MainActor.assumeIsolated {
+                SnapshotRenderer.runQuota(outDir: args[i + 1], withPeers: args.contains("--with-cached-peers"))
             }
             return
         }

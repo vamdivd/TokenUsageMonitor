@@ -204,6 +204,10 @@ struct PopoverView: View {
             }
                 .rotationEffect(.degrees(store.isRefreshing ? 180 : 0))
                 .animation(.easeInOut(duration: 0.4), value: store.isRefreshing)
+            iconButton("clock.arrow.circlepath", help: "额度历史 · 对比每轮可用 Token") {
+                store.page = .quotaHistory
+                store.openDashboard()
+            }
             iconButton("macwindow", help: "打开面板") { store.openDashboard() }
         }
     }
@@ -349,6 +353,17 @@ struct PopoverView: View {
             companyHeaderRow(company: "OpenAI", product: "Codex", dotColor: Palette.codex, plan: rl.planType)
 
             popoverNestedBlock(accentColor: tint) {
+                if let secondary = rl.secondary {
+                    HStack {
+                        Text(secondary.limitTitle)
+                        Text("· \(resetLine(secondary))").foregroundStyle(.secondary)
+                        Spacer()
+                        Text(Formatters.percent(secondary.effectiveUsedPercent(), digits: 0)).monospacedDigit()
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    InlineBar(ratio: secondary.effectiveUsedPercent() / 100,
+                              color: Palette.quota(secondary.effectiveUsedPercent()), height: 5.5)
+                }
                 HStack(spacing: 6) {
                     Text(w.limitTitle)
                         .font(.system(size: 11.5, weight: .medium))
@@ -531,8 +546,8 @@ struct PopoverView: View {
     }
 
     private func resetLine(_ w: RateLimitWindowInfo) -> String {
-        guard let r = w.resetsAt else { return w.countdownText() }
-        return "\(w.countdownText()) · \(Formatters.dateTimeShort.string(from: r))"
+        guard let r = w.resetsAt, r > Date() else { return w.shortCountdownText() }
+        return "\(w.shortCountdownText()) · \(Formatters.monthDayShort.string(from: r)) \(Formatters.timeOnly.string(from: r))"
     }
 
     private var weekChart: some View {

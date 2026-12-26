@@ -95,6 +95,8 @@ enum GistSyncError: LocalizedError {
     case missingToken
     case missingGistId
     case missingGistScope
+    case notPrivate
+    case incompletePeer
     case invalidResponse(Int, String)
     case malformedPayload
 
@@ -104,6 +106,10 @@ enum GistSyncError: LocalizedError {
             return "未检测到有效的 GitHub Token，请先在网页点击 Generate token 并复制"
         case .missingGistId:
             return "未绑定同步 Gist"
+        case .notPrivate:
+            return "无法确认这是私密同步账本，已停止上传。"
+        case .incompletePeer:
+            return "远端设备数据不完整，已保留上次同步结果。请稍后重试。"
         case .missingGistScope:
             return "该 Token 未勾选 gist 权限，请点击「去 GitHub 一键生成」重新生成"
         case .invalidResponse(let code, let detail):
@@ -335,21 +341,63 @@ final class GistSyncService: @unchecked Sendable {
         return out.sorted { $0.deviceName < $1.deviceName }
     }
 
+    // Keep previously received quota observations locally. The Gist schema and payload
+    // remain unchanged. Only currently connected devices contribute to the history.
+    private static func readingsURL(for peer: DeviceSyncSnapshot) -> URL {
+        peersCacheDir.appendingPathComponent(sanitizeDeviceId(peer.deviceId) + ".readings")
+    }
+
+    static func peerReadings(for peers: [DeviceSyncSnapshot]) -> [QuotaReading] {
+        let cutoff = Date().addingTimeInterval(-180 * 86400)
+        var readings: [QuotaReading] = []
+        for peer in peers {
+            if let data = try? Data(contentsOf: readingsURL(for: peer)),
+               let history = try? JSONDecoder().decode([QuotaReading].self, from: data) {
+                readings.append(contentsOf: history)
+            }
+            let pools: [(QuotaPool, SyncedRateLimit?)] = [
+                (.codex, peer.rateLimit), (.gemini, peer.agyRateLimit), (.partner, peer.agyPartnerRateLimit)
+            ]
+            for (pool, rate) in pools {
+                guard let rate else { continue }
+                let windows: [(Int?, Double?, Double?)] = [
+                    (rate.windowMinutes, rate.usedPercent, rate.resetsAtEpoch),
+                    (rate.secondaryWindowMinutes, rate.secondaryUsedPercent, rate.secondaryResetsAtEpoch)
+                ]
+                for (minutes, percent, reset) in windows {
+                    guard let minutes, let period = QuotaPeriod(rawValue: minutes),
+                          let percent, percent > 0, let reset else { continue }
+                    readings.append(QuotaReading(pool: pool, period: period, plan: rate.planType,
+                        timestamp: Date(timeIntervalSince1970: rate.observedAtEpoch),
+                        reset: Date(timeIntervalSince1970: reset), percent: percent, remote: true))
+                }
+            }
+        }
+        return Array(Set(readings.filter { $0.timestamp >= cutoff }))
+    }
+
     static func saveCachedPeers(_ peers: [DeviceSyncSnapshot], excludingDeviceId localId: String) {
         let fm = FileManager.default
         let dir = peersCacheDir
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-            for f in existing where f.pathExtension == "json" {
-                try? fm.removeItem(at: f)
+        let encoder = JSONEncoder()
+        var retained: Set<String> = []
+        for peer in peers where peer.deviceId != localId {
+            let safe = sanitizeDeviceId(peer.deviceId)
+            let url = dir.appendingPathComponent("\(safe).json")
+            let historyURL = readingsURL(for: peer)
+            retained.formUnion([url.lastPathComponent, historyURL.lastPathComponent])
+            let points = peerReadings(for: [peer]).sorted { $0.timestamp < $1.timestamp }.suffix(40_000)
+            if let data = try? encoder.encode(Array(points)) {
+                try? data.write(to: historyURL, options: .atomic)
+            }
+            if let data = try? encoder.encode(peer) {
+                try? data.write(to: url, options: .atomic)
             }
         }
-        let encoder = JSONEncoder()
-        for p in peers where p.deviceId != localId {
-            let safe = sanitizeDeviceId(p.deviceId)
-            let url = dir.appendingPathComponent("\(safe).json")
-            if let data = try? encoder.encode(p) {
-                try? data.write(to: url, options: .atomic)
+        if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in existing where ["json", "readings"].contains(f.pathExtension) && !retained.contains(f.lastPathComponent) {
+                try? fm.removeItem(at: f)
             }
         }
     }
@@ -482,7 +530,7 @@ final class GistSyncService: @unchecked Sendable {
         var bestUpdated = ""
 
         for item in list {
-            guard let gid = item["id"] as? String, !gid.isEmpty else { continue }
+            guard item["public"] as? Bool == false, let gid = item["id"] as? String, !gid.isEmpty else { continue }
             let desc = (item["description"] as? String) ?? ""
             if desc.contains("Private App Release Channel") { continue }
             let files = (item["files"] as? [String: Any]) ?? [:]
@@ -565,12 +613,25 @@ final class GistSyncService: @unchecked Sendable {
     static func syncWithGistAndReadManifest(
         token: String,
         gistId: String,
-        localSnapshot: DeviceSyncSnapshot
+        localSnapshot: DeviceSyncSnapshot,
+        session: URLSession = .shared
     ) async throws -> (peers: [DeviceSyncSnapshot], manifest: ReleaseManifest?, directory: DeviceDirectoryConfig?) {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanId = normalizeGistId(gistId)
         guard !cleanToken.isEmpty else { throw GistSyncError.missingToken }
         guard !cleanId.isEmpty else { throw GistSyncError.missingGistId }
+
+        guard cleanId.allSatisfy({ $0.isHexDigit }),
+              let url = URL(string: "https://api.github.com/gists/\(cleanId)") else { throw GistSyncError.missingGistId }
+        // Check manual as well as discovered IDs before sending any usage data.
+        let (meta, metaResponse) = try await session.data(for: makeRequest(url: url, method: "GET", token: cleanToken))
+        let status = (metaResponse as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else { throw GistSyncError.invalidResponse(status, extractErrorMessage(meta)) }
+        guard let target = try? JSONSerialization.jsonObject(with: meta) as? [String: Any],
+              target["public"] as? Bool == false,
+              (target["description"] as? String)?.contains("Private App Release Channel") != true else {
+            throw GistSyncError.notPrivate
+        }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -583,9 +644,8 @@ final class GistSyncService: @unchecked Sendable {
             ]
         ]
         let body = try JSONSerialization.data(withJSONObject: patchPayload)
-        let url = URL(string: "https://api.github.com/gists/\(cleanId)")!
         let req = makeRequest(url: url, method: "PATCH", token: cleanToken, body: body)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             throw GistSyncError.invalidResponse(code, extractErrorMessage(data))
@@ -617,20 +677,20 @@ final class GistSyncService: @unchecked Sendable {
             let truncated = (meta["truncated"] as? Bool) ?? false
             var contentStr = meta["content"] as? String
 
-            if (truncated || contentStr == nil), let rawUrlStr = meta["raw_url"] as? String, let rawUrl = URL(string: rawUrlStr) {
+            if truncated { contentStr = nil }
+            if contentStr == nil, let rawUrlStr = meta["raw_url"] as? String, let rawUrl = URL(string: rawUrlStr) {
                 var rawReq = URLRequest(url: rawUrl, timeoutInterval: 20)
                 rawReq.setValue("TokenUsageMonitor/1.5", forHTTPHeaderField: "User-Agent")
-                if let (rawData, rawResp) = try? await URLSession.shared.data(for: rawReq),
+                if let (rawData, rawResp) = try? await session.data(for: rawReq),
                    ((rawResp as? HTTPURLResponse)?.statusCode ?? 0) == 200 {
                     contentStr = String(data: rawData, encoding: .utf8)
                 }
             }
 
-            if let text = contentStr, let jsonData = text.data(using: .utf8),
-               let peerSnap = try? decoder.decode(DeviceSyncSnapshot.self, from: jsonData),
-               peerSnap.deviceId != localSnapshot.deviceId {
-                peers.append(peerSnap)
-            }
+            guard let text = contentStr, let jsonData = text.data(using: .utf8),
+                  let peerSnap = try? decoder.decode(DeviceSyncSnapshot.self, from: jsonData),
+                  peerSnap.schemaVersion == schemaVersion else { throw GistSyncError.incompletePeer }
+            if peerSnap.deviceId != localSnapshot.deviceId { peers.append(peerSnap) }
         }
 
         saveCachedPeers(peers, excludingDeviceId: localSnapshot.deviceId)

@@ -1,0 +1,303 @@
+import Foundation
+
+enum QuotaPool: String, Codable, CaseIterable, Identifiable {
+    case codex, gemini, partner
+    var id: String { rawValue }
+    var name: String {
+        switch self {
+        case .codex: return "Codex"
+        case .gemini: return "Gemini"
+        case .partner: return "Claude & GPT"
+        }
+    }
+}
+
+enum QuotaPeriod: Int, Codable, CaseIterable, Identifiable {
+    case weekly = 10080, fiveHours = 300
+    var id: Int { rawValue }
+    var name: String { self == .weekly ? "每周" : "5 小时" }
+    var duration: TimeInterval { Double(rawValue) * 60 }
+}
+
+struct QuotaReading: Codable, Hashable {
+    let pool: QuotaPool
+    let period: QuotaPeriod
+    let plan: String
+    let timestamp: Date
+    let reset: Date
+    let percent: Double
+    var remote = false
+}
+
+/// The only history data exposed to the UI and JSON export. No prompts, paths or session IDs.
+struct QuotaCycle: Identifiable, Codable {
+    let pool: QuotaPool
+    let period: QuotaPeriod
+    let plan: String
+    let start: Date
+    let reset: Date
+    let end: Date
+    let lastObserved: Date
+    let lastPercent: Double
+    let localTokens: Int64
+    let peerTokens: Int64
+    let recordedTokens: Int64
+    let sampleTokens: Int64
+    let samplePoints: Double
+    let sampleModel: String?
+    let cacheShare: Double
+    let outputShare: Double
+    let hourlyEstimate: Bool
+    let estimatedCapacity: Int64?
+    var rawChangePercent: Double?
+    var changePercent: Double?
+    var comparisonNote: String = ""
+
+    var id: String { "\(pool.rawValue)-\(period.rawValue)-\(reset.timeIntervalSince1970)" }
+    var endedEarly: Bool { reset.timeIntervalSince(end) > 60 }
+    var shortStatus: String { endedEarly ? "提前切换" : (end > Date() ? "进行中" : "已结束") }
+
+    mutating func compare(to previous: QuotaCycle?) {
+        guard estimatedCapacity != nil else {
+            comparisonNote = "有效样本不足 5 个百分点，暂不推算满额。"
+            return
+        }
+        guard let previous else {
+            comparisonNote = "没有更早的同类周期可供比较。"
+            return
+        }
+        if let capacity = estimatedCapacity, let before = previous.estimatedCapacity, before > 0 {
+            rawChangePercent = (Double(capacity) / Double(before) - 1) * 100
+        }
+        guard plan == previous.plan, !["混合", "未知"].contains(plan) else {
+            comparisonNote = "套餐发生变化或不明确，暂不比较。"
+            return
+        }
+        guard samplePoints >= 20, previous.samplePoints >= 20, rawChangePercent != nil else {
+            comparisonNote = "两轮有效样本均达到 20 个百分点后才比较。"
+            return
+        }
+        guard hourlyEstimate == previous.hourlyEstimate else {
+            comparisonNote = "本机采样与多机小时粗估口径不同，暂不比较。"
+            return
+        }
+        guard let model = sampleModel, model == previous.sampleModel,
+              !model.lowercased().contains("unknown") else {
+            comparisonNote = "主要模型不同或用量分散，暂不比较。"
+            return
+        }
+        guard abs(cacheShare - previous.cacheShare) <= 0.10,
+              abs(outputShare - previous.outputShare) <= 0.05 else {
+            comparisonNote = "缓存或输出占比变化较大，暂不比较。"
+            return
+        }
+        changePercent = rawChangePercent
+        let delta = (estimatedCapacity ?? 0) - (previous.estimatedCapacity ?? 0)
+        if delta == 0 {
+            comparisonNote = "按相近的用法估算，本轮满额与上一轮持平。"
+        } else {
+            comparisonNote = "按相近的用法估算，本轮满额比上一轮\(delta < 0 ? "少" : "多")约 \(Formatters.tokens(abs(delta))) Token。"
+        }
+    }
+}
+
+enum QuotaHistory {
+    private struct Events {
+        var local: [UsageEvent] = []
+        var peer: [UsageEvent] = []
+    }
+
+    // Compare only short, contiguous local bursts. A synchronized hour bucket cannot tell
+    // us which minute a peer was active, so exclude the whole overlapping hour from the fit.
+    private struct Sample {
+        var tokens: Int64 = 0
+        var points: Double = 0
+        var cached: Int64 = 0
+        var output: Int64 = 0
+        var models: [String: Int64] = [:]
+
+        mutating func add(_ burst: ArraySlice<QuotaReading>, events: ArraySlice<UsageEvent>,
+                          peers: ArraySlice<UsageEvent>) {
+            guard let first = burst.first, let last = burst.last, last.timestamp > first.timestamp else { return }
+            let span = last.percent - first.percent
+            guard span >= 1.0 else { return }
+            let left = peers.firstAfter(first.timestamp.addingTimeInterval(-1800))
+            if left < peers.endIndex && peers[left].timestamp.addingTimeInterval(-1800) <= last.timestamp { return }
+            let start = events.firstAfter(first.timestamp)
+            let end = events.firstAfter(last.timestamp)
+            guard start < end else { return }
+            var added: Int64 = 0
+            for e in events[start..<end] {
+                added += e.totalTokens
+                cached += e.cacheRead
+                output += e.output
+                models[e.model, default: 0] += e.totalTokens
+            }
+            if added > 0 {
+                points += span
+                tokens += added
+            }
+        }
+
+        // Gist peers carry hourly usage, not per-request timestamps. For a cycle
+        // observed near zero, a separate coarse estimate can use all known devices.
+        static func hourly(_ points: [QuotaReading], usage: ArraySlice<UsageEvent>,
+                           peers: ArraySlice<UsageEvent>) -> Sample? {
+            guard let first = points.first, let last = points.last,
+                  first.percent <= 5, last.percent >= 5, last.percent - first.percent >= 4,
+                  !peers.isEmpty, last.timestamp > first.timestamp else { return nil }
+            // Daemon and CLI readings can briefly arrive out of order. Accept small
+            // recovered dips, but do not extrapolate across an in-cycle reset.
+            var peak = 0.0
+            for p in points {
+                if peak - p.percent > 5 { return nil }
+                peak = max(peak, p.percent)
+            }
+            guard peak - last.percent <= 1 else { return nil }
+            var result = Sample()
+            let end = last.timestamp
+            for (series, cutoff) in [(usage, end), (peers, end.addingTimeInterval(1800))] {
+                for event in series where event.timestamp <= cutoff {
+                    result.tokens += event.totalTokens
+                    result.cached += event.cacheRead
+                    result.output += event.output
+                    result.models[event.model, default: 0] += event.totalTokens
+                }
+            }
+            guard result.tokens > 0, peers.contains(where: { $0.timestamp < end.addingTimeInterval(1800) }) else { return nil }
+            result.points = last.percent
+            return result
+        }
+
+        var capacity: Int64? {
+            guard points >= 5, tokens > 0 else { return nil }
+            return Int64(exactly: (Double(tokens) * 100 / points).rounded())
+        }
+        var dominantModel: String? {
+            guard let best = models.max(by: { $0.value < $1.value }),
+                  Double(best.value) >= Double(tokens) * 0.8 else { return nil }
+            return best.key
+        }
+    }
+
+    static func export(_ cycles: [QuotaCycle]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(cycles)
+    }
+
+    static func cycles(local: ScanResult, merged: ScanResult, now: Date = Date()) -> [QuotaCycle] {
+        var readings = merged.quotaReadings
+        for item in local.sessions where item.parsed.provider == "codex" {
+            for s in item.parsed.quotaSamples {
+                guard let period = QuotaPeriod(rawValue: s.windowMinutes) else { continue }
+                readings.append(QuotaReading(pool: .codex, period: period, plan: s.planType,
+                                             timestamp: s.timestamp, reset: s.resetsAt, percent: s.usedPercent))
+            }
+        }
+        readings.removeAll {
+            !(0...100).contains($0.percent) || $0.timestamp > now ||
+            $0.timestamp >= $0.reset || $0.reset.timeIntervalSince($0.timestamp) > $0.period.duration + 60
+        }
+        guard !readings.isEmpty else { return [] }
+        var events: [QuotaPool: Events] = [:]
+        for item in merged.sessions {
+            for event in item.parsed.events {
+                let pool: QuotaPool = item.parsed.provider == "codex"
+                    ? .codex : (UsageCollectorEngine.isAgyPartnerModel(event.model) ? .partner : .gemini)
+                if item.isLocalDevice {
+                    events[pool, default: Events()].local.append(event)
+                } else {
+                    events[pool, default: Events()].peer.append(event)
+                }
+            }
+        }
+        var result: [QuotaCycle] = []
+        for pool in QuotaPool.allCases {
+            let localUsage = (events[pool]?.local ?? []).sorted { $0.timestamp < $1.timestamp }
+            let peerUsage = (events[pool]?.peer ?? []).sorted { $0.timestamp < $1.timestamp }
+            for period in QuotaPeriod.allCases {
+                let observations = readings.filter { $0.pool == pool && $0.period == period }
+                    .sorted { $0.reset < $1.reset }
+                var groups: [[QuotaReading]] = []
+                // A reset timestamp often jitters by seconds. Do not round across a minute boundary.
+                for p in observations {
+                    if let anchor = groups.last?.first, p.reset.timeIntervalSince(anchor.reset) <= 60 {
+                        groups[groups.count - 1].append(p)
+                    } else {
+                        groups.append([p])
+                    }
+                }
+                // Idle rolling windows continually advertise "now + 5h" at zero usage.
+                if pool != .codex { groups.removeAll { !$0.contains(where: { $0.percent > 0 }) } }
+                let starts = groups.map { group -> Date in
+                    let nominal = group[0].reset.addingTimeInterval(-period.duration)
+                    let first = group.map(\.timestamp).min()!
+                    return min(nominal, first)
+                }
+                var previous: QuotaCycle?
+                for (i, group) in groups.enumerated() {
+                    let start = starts[i]
+                    let reset = group[0].reset
+                    let end = i + 1 < starts.count ? min(reset, starts[i + 1]) : reset
+                    guard start < end else { continue }
+                    let points = group.filter { $0.timestamp < end }.sorted { $0.timestamp < $1.timestamp }
+                    guard let last = points.last else { continue }
+                    let plans = Set(points.map { $0.plan.lowercased() }.filter { !$0.isEmpty && $0 != "unknown" })
+                    let plan = plans.count > 1 ? "混合" : plans.first?.uppercased() ?? "未知"
+                    let usage = localUsage[...].between(start, end).prefix { $0.timestamp <= now }
+                    // Synced events are represented at the midpoint of each hour.
+                    let peers = peerUsage[...].between(start, end)
+                    var sample = Sample()
+                    let precise = points.filter { !$0.remote }
+                    var left = 0
+                    for j in precise.indices.dropFirst() {
+                        let gap = precise[j].timestamp.timeIntervalSince(precise[j - 1].timestamp)
+                        if gap <= 1800 && precise[j].percent >= precise[j - 1].percent - 0.02 { continue }
+                        sample.add(precise[left..<j], events: usage, peers: peerUsage[...])
+                        left = j
+                    }
+                    sample.add(precise[left...], events: usage, peers: peerUsage[...])
+                    let coarse = sample.points < 20 ? Sample.hourly(points, usage: usage, peers: peers) : nil
+                    if let coarse { sample = coarse }
+                    let localTokens = usage.reduce(Int64(0)) { $0 + $1.totalTokens }
+                    let peerTokens = peers.reduce(Int64(0)) { $0 + $1.totalTokens }
+                    var cycle = QuotaCycle(
+                        pool: pool, period: period, plan: plan, start: start, reset: reset, end: end,
+                        lastObserved: last.timestamp, lastPercent: last.percent,
+                        localTokens: localTokens, peerTokens: peerTokens, recordedTokens: localTokens + peerTokens,
+                        sampleTokens: sample.tokens, samplePoints: sample.points, sampleModel: sample.dominantModel,
+                        cacheShare: Double(sample.cached) / Double(max(1, sample.tokens)),
+                        outputShare: Double(sample.output) / Double(max(1, sample.tokens)),
+                        hourlyEstimate: coarse != nil, estimatedCapacity: sample.capacity
+                    )
+                    cycle.compare(to: previous)
+                    result.append(cycle)
+                    previous = cycle
+                }
+            }
+        }
+        return result.sorted { $0.reset > $1.reset }
+    }
+}
+
+extension ArraySlice where Element == UsageEvent {
+    /// Binary search on time-sorted events, retaining the original slice indices.
+    func firstAfter(_ date: Date, inclusive: Bool = false) -> Int {
+        var lo = startIndex, hi = endIndex
+        while lo < hi {
+            let m = lo + (hi - lo) / 2
+            if self[m].timestamp < date || (!inclusive && self[m].timestamp == date) {
+                lo = m + 1
+            } else {
+                hi = m
+            }
+        }
+        return lo
+    }
+
+    func between(_ from: Date, _ to: Date) -> Self {
+        self[firstAfter(from, inclusive: true)..<firstAfter(to, inclusive: true)]
+    }
+}

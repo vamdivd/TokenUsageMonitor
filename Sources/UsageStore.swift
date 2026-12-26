@@ -13,6 +13,24 @@ final class UsageStore: ObservableObject {
     /// Dashboard numbers honoring the filters below.
     @Published var snapshot: DashboardSnapshot?
     @Published var isRefreshing = false
+    @Published var quotaCycles: [QuotaCycle] = []
+    @Published var historyPool: QuotaPool = .codex {
+        didSet {
+            selectedCycleID = nil
+            if !quotaCycles.contains(where: { $0.pool == historyPool && $0.period == historyPeriod }),
+               let available = quotaCycles.first(where: { $0.pool == historyPool }) {
+                historyPeriod = available.period
+            }
+        }
+    }
+    @Published var historyPeriod: QuotaPeriod = .weekly { didSet { selectedCycleID = nil } }
+    @Published var selectedCycleID: String?
+    var visibleCycles: [QuotaCycle] {
+        quotaCycles.filter { $0.pool == historyPool && $0.period == historyPeriod }
+    }
+    private var mergeRevision = 0
+    private var filterRevision = 0
+    private var pendingSync = false
 
     @Published var providerFilter: ProviderFilter = .all { didSet { reaggregate() } }
     @Published var deviceFilter: String = "all" { didSet { reaggregate() } }
@@ -28,7 +46,7 @@ final class UsageStore: ObservableObject {
     @Published var modelFilter: String? = nil { didSet { reaggregate() } }
     @Published var hideAutomatedSessions: Bool {
         didSet {
-            UserDefaults.standard.set(hideAutomatedSessions, forKey: "hideAutomatedSessions")
+            if liveMode { UserDefaults.standard.set(hideAutomatedSessions, forKey: "hideAutomatedSessions") }
             reaggregate()
         }
     }
@@ -200,10 +218,11 @@ final class UsageStore: ObservableObject {
 
     init(autoStart: Bool) {
         self.liveMode = autoStart
-        let d = UserDefaults.standard
-        let devId = GistSyncService.defaultDeviceId()
+        // Offscreen rendering must not create device identities or persist preview settings.
+        let d = autoStart ? UserDefaults.standard : UserDefaults(suiteName: "com.growthos.token-usage-monitor.preview")!
+        let devId = autoStart ? GistSyncService.defaultDeviceId() : "preview"
         self.localDeviceId = devId
-        self.localDeviceName = GistSyncService.defaultDeviceName()
+        self.localDeviceName = autoStart ? GistSyncService.defaultDeviceName() : "本机"
         self.gistSyncEnabled = d.bool(forKey: "gistSyncEnabled")
         self.gistId = d.string(forKey: "syncGistId") ?? ""
         self.githubToken = autoStart ? LocalTokenStore.loadToken() : ""
@@ -231,7 +250,7 @@ final class UsageStore: ObservableObject {
         refreshIntervalSeconds = iv > 0 ? iv : 30
         launchAtLogin = FileManager.default.fileExists(atPath: Self.launchAgentURL.path)
 
-        let loadedPeers = GistSyncService.loadCachedPeers(excludingDeviceId: devId)
+        let loadedPeers = autoStart ? GistSyncService.loadCachedPeers(excludingDeviceId: devId) : []
         self.cachedPeers = loadedPeers
         self.syncedPeerCount = loadedPeers.count
 
@@ -350,31 +369,50 @@ final class UsageStore: ObservableObject {
 
     // MARK: Refresh & Aggregation
 
-    func refresh(force: Bool = false) {
-        if isSystemSleeping && !force { return }
-        if isRefreshing && !force { return }
-        isRefreshing = true
-        let days = daysWindow, prov = providerFilter, devF = deviceFilter, q = search
-        let projF = projectFilter, dayF = dayFilter, hrF = hourFilter, modF = modelFilter, hideAuto = hideAutomatedSessions
-        let aliases = deviceAliases
-        let eng = engine
-        let locId = localDeviceId
-        let locName = localDeviceName
-        let peers = gistSyncEnabled ? cachedPeers : []
+    private struct Filters: Equatable {
+        let days: DaysWindow
+        let provider: ProviderFilter
+        let device: String
+        let project: String?
+        let day: Date?
+        let hour: Int?
+        let model: String?
+        let hideAutomated: Bool
+        let query: String
 
+        func aggregate(_ merged: ScanResult, using engine: UsageCollectorEngine,
+                       overview: DashboardSnapshot?) -> DashboardSnapshot {
+            if let overview, days == .d30, provider == .all, device == "all", project == nil,
+               day == nil, hour == nil, model == nil, !hideAutomated, query.isEmpty {
+                return overview
+            }
+            return engine.aggregate(merged, daysWindow: days, providerFilter: provider, deviceFilter: device,
+                                    projectFilter: project, dayFilter: day, hourFilter: hour,
+                                    modelFilter: model, hideAutomatedSessions: hideAutomated, search: query)
+        }
+    }
+
+    private var filters: Filters {
+        Filters(days: daysWindow, provider: providerFilter, device: deviceFilter, project: projectFilter,
+                day: dayFilter, hour: hourFilter, model: modelFilter, hideAutomated: hideAutomatedSessions,
+                query: search.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    func refresh(force: Bool = false) {
+        guard !isRefreshing, !isSystemSleeping || force else { return }
+        isRefreshing = true
+        let eng = engine
         worker.async { [weak self] in
             let raw = eng.scan(forceReloadAll: force)
-            let merged = eng.mergeWithPeers(localScan: raw, localDeviceId: locId, localDeviceName: locName, peers: peers, deviceAliases: aliases)
-            let ov = eng.aggregate(merged, daysWindow: .d30, providerFilter: .all, deviceFilter: "all", search: "")
-            let snap = eng.aggregate(merged, daysWindow: days, providerFilter: prov, deviceFilter: devF, projectFilter: projF, dayFilter: dayF, hourFilter: hrF, modelFilter: modF, hideAutomatedSessions: hideAuto, search: q)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.rawLocalScan = raw
-                self.lastMergedScan = merged
-                self.overview = ov
-                self.snapshot = snap
                 self.isRefreshing = false
-                self.evaluateQuotaNotifications(ov)
+                self.rebuildMergedScanAndAggregate()
+                if self.pendingSync {
+                    self.pendingSync = false
+                    if self.gistSyncEnabled { self.syncGistNow(silent: true) }
+                }
             }
         }
     }
@@ -385,59 +423,76 @@ final class UsageStore: ObservableObject {
         rawLocalScan = raw
         let peers = simulatedPeers ?? (gistSyncEnabled ? cachedPeers : [])
         syncedPeerCount = peers.count
-        let merged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId, localDeviceName: localDeviceName, peers: peers, deviceAliases: deviceAliases)
+        let merged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId,
+                                           localDeviceName: localDeviceName, peers: peers, deviceAliases: deviceAliases)
         lastMergedScan = merged
-        overview = engine.aggregate(merged, daysWindow: .d30, providerFilter: .all, deviceFilter: "all", search: "")
-        snapshot = engine.aggregate(merged, daysWindow: daysWindow, providerFilter: providerFilter, deviceFilter: deviceFilter, projectFilter: projectFilter, dayFilter: dayFilter, hourFilter: hourFilter, modelFilter: modelFilter, hideAutomatedSessions: hideAutomatedSessions, search: search)
+        overview = engine.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
+        quotaCycles = QuotaHistory.cycles(local: raw, merged: merged)
+        reaggregateSynchronously()
     }
 
     private func rebuildMergedScanAndAggregate() {
         guard let raw = rawLocalScan else { return }
         let peers = gistSyncEnabled ? cachedPeers : []
         syncedPeerCount = peers.count
-        if !gistSyncEnabled && deviceFilter != "all" {
-            deviceFilter = "all"
-        }
-        let days = daysWindow, prov = providerFilter, devF = deviceFilter, q = search
-        let projF = projectFilter, dayF = dayFilter, hrF = hourFilter, modF = modelFilter, hideAuto = hideAutomatedSessions
-        let aliases = deviceAliases
-        let eng = engine
-        let locId = localDeviceId, locName = localDeviceName
+        if !gistSyncEnabled && deviceFilter != "all" { deviceFilter = "all" }
+        mergeRevision += 1
+        let revision = mergeRevision
+        let current = filters, aliases = deviceAliases
+        let eng = engine, locId = localDeviceId, locName = localDeviceName
         worker.async { [weak self] in
-            let merged = eng.mergeWithPeers(localScan: raw, localDeviceId: locId, localDeviceName: locName, peers: peers, deviceAliases: aliases)
-            let ov = eng.aggregate(merged, daysWindow: .d30, providerFilter: .all, deviceFilter: "all", search: "")
-            let snap = eng.aggregate(merged, daysWindow: days, providerFilter: prov, deviceFilter: devF, projectFilter: projF, dayFilter: dayF, hourFilter: hrF, modelFilter: modF, hideAutomatedSessions: hideAuto, search: q)
+            let merged = eng.mergeWithPeers(localScan: raw, localDeviceId: locId, localDeviceName: locName,
+                                             peers: peers, deviceAliases: aliases)
+            let ov = eng.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
+            let snap = current.aggregate(merged, using: eng, overview: ov)
+            let history = QuotaHistory.cycles(local: raw, merged: merged)
             DispatchQueue.main.async {
-                self?.lastMergedScan = merged
-                self?.overview = ov
-                self?.snapshot = snap
+                guard let self, self.mergeRevision == revision else { return }
+                self.filterRevision += 1
+                self.lastMergedScan = merged
+                self.overview = ov
+                self.quotaCycles = history
+                if current == self.filters {
+                    self.snapshot = snap
+                } else {
+                    self.reaggregate()
+                }
+                self.evaluateQuotaNotifications(ov)
             }
         }
     }
 
     func reaggregateSynchronously() {
         guard let merged = lastMergedScan else { return }
-        snapshot = engine.aggregate(
-            merged,
-            daysWindow: daysWindow,
-            providerFilter: providerFilter,
-            deviceFilter: deviceFilter,
-            projectFilter: projectFilter,
-            dayFilter: dayFilter,
-            hourFilter: hourFilter,
-            modelFilter: modelFilter,
-            hideAutomatedSessions: hideAutomatedSessions,
-            search: search
-        )
+        snapshot = filters.aggregate(merged, using: engine, overview: overview)
     }
 
     private func reaggregate() {
-        guard let merged = lastMergedScan else { refresh(); return }
-        let days = daysWindow, prov = providerFilter, devF = deviceFilter, q = search, eng = engine
-        let projF = projectFilter, dayF = dayFilter, hrF = hourFilter, modF = modelFilter, hideAuto = hideAutomatedSessions
-        worker.async { [weak self] in
-            let snap = eng.aggregate(merged, daysWindow: days, providerFilter: prov, deviceFilter: devF, projectFilter: projF, dayFilter: dayF, hourFilter: hrF, modelFilter: modF, hideAutomatedSessions: hideAuto, search: q)
-            DispatchQueue.main.async { self?.snapshot = snap }
+        guard liveMode, let merged = lastMergedScan else { return }
+        filterRevision += 1
+        let revision = filterRevision
+        // A drill-down often updates several filters in one UI action.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, revision == self.filterRevision else { return }
+            let current = self.filters, eng = self.engine, ov = self.overview
+            self.worker.async { [weak self] in
+                let snap = current.aggregate(merged, using: eng, overview: ov)
+                DispatchQueue.main.async {
+                    guard let self, revision == self.filterRevision, current == self.filters else { return }
+                    self.snapshot = snap
+                }
+            }
+        }
+    }
+
+    func exportQuotaHistory() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "quota-history-\(historyPool.rawValue)-\(historyPeriod.rawValue)m.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try QuotaHistory.export(visibleCycles).write(to: url, options: .atomic)
+        } catch {
+            NSApp.presentError(error)
         }
     }
 
@@ -712,15 +767,27 @@ final class UsageStore: ObservableObject {
     }
 
     func copyRemoteSyncSetupCommand() {
-        let gidArg = gistId.isEmpty ? "" : " --gist-id \(gistId)"
-        let cmd = """
-        # 在远端 Linux / 另一台机器执行一次即可（每 10 分钟后台增量同步脱敏快照）
-        TOKEN_USAGE_GIST_TOKEN='<粘贴同一条 gist Token>' python3 ~/.gemini/config/plugins/token-usage-monitor/lib/gist_sync.py\(gidArg)
-        """
+        let gid = GistSyncService.normalizeGistId(gistId)
+        guard !gid.isEmpty, gid.allSatisfy({ $0.isHexDigit }) else {
+            gistStatusIsError = true
+            gistStatusText = "请先连接有效的同步账本。"
+            return
+        }
+        let cmd = "python3 scripts/sync_agent.py --gist-id \(gid)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
         gistStatusIsError = false
-        gistStatusText = "已复制远端机器同步命令（将 <粘贴同一条 gist Token> 替换后运行即可自动汇入）"
+        gistStatusText = "已复制单次同步命令。在远端仓库根目录运行，首次按提示输入 Token。"
+    }
+
+    private func localSnapshotForSync() async -> DeviceSyncSnapshot {
+        let raw = rawLocalScan, eng = engine, id = localDeviceId, name = localDeviceName
+        return await withCheckedContinuation { continuation in
+            worker.async {
+                let snapshot = GistSyncService.buildLocalSnapshot(from: raw ?? eng.scan(), deviceId: id, deviceName: name)
+                continuation.resume(returning: snapshot)
+            }
+        }
     }
 
     private func scheduleSearch() {
@@ -833,14 +900,11 @@ final class UsageStore: ObservableObject {
         gistStatusIsError = false
         gistStatusText = "正在验证 GitHub 账号并自动匹配同步账本…"
 
-        let raw = rawLocalScan ?? engine.scan()
-        rawLocalScan = raw
-        let tagged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId, localDeviceName: localDeviceName, peers: [])
-        let localSnap = GistSyncService.buildLocalSnapshot(from: tagged, deviceId: localDeviceId, deviceName: localDeviceName)
         let preferredGid = gistId
 
         Task {
             do {
+                let localSnap = await localSnapshotForSync()
                 let result = try await GistSyncService.connectAndAutoSetup(
                     token: tok,
                     preferredGistId: preferredGid,
@@ -865,7 +929,6 @@ final class UsageStore: ObservableObject {
                 } else {
                     self.gistStatusText = "已连接 @\(result.username) · 已自动配对并汇总另外 \(result.peers.count) 台设备"
                 }
-                self.rebuildMergedScanAndAggregate()
             } catch {
                 self.gistStatusIsError = true
                 self.gistStatusText = error.localizedDescription
@@ -891,7 +954,6 @@ final class UsageStore: ObservableObject {
         manualTokenDraft = ""
         gistStatusIsError = false
         gistStatusText = "已断开 GitHub 连接"
-        rebuildMergedScanAndAggregate()
     }
 
     private func triggerAutoGistSyncIfNeeded(force: Bool) {
@@ -912,13 +974,9 @@ final class UsageStore: ObservableObject {
         gistStatusIsError = false
         gistStatusText = "正在创建私密 Gist 并上传本机快照…"
 
-        let raw = rawLocalScan ?? engine.scan()
-        rawLocalScan = raw
-        let tagged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId, localDeviceName: localDeviceName, peers: [])
-        let localSnap = GistSyncService.buildLocalSnapshot(from: tagged, deviceId: localDeviceId, deviceName: localDeviceName)
-
         Task {
             do {
+                let localSnap = await localSnapshotForSync()
                 let newId = try await GistSyncService.createSecretGist(token: tok, localSnapshot: localSnap)
                 self.gistId = newId
                 self.gistSyncEnabled = true
@@ -937,6 +995,10 @@ final class UsageStore: ObservableObject {
 
     func syncGistNow(silent: Bool = false) {
         guard !isSyncingGist else { return }
+        if isRefreshing && gistSyncEnabled {
+            pendingSync = true
+            return
+        }
         let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let gid = GistSyncService.normalizeGistId(gistId)
         guard !tok.isEmpty else {
@@ -960,13 +1022,9 @@ final class UsageStore: ObservableObject {
             gistStatusText = "正在与 GitHub Gist 同步…"
         }
 
-        let raw = rawLocalScan ?? engine.scan()
-        rawLocalScan = raw
-        let tagged = engine.mergeWithPeers(localScan: raw, localDeviceId: localDeviceId, localDeviceName: localDeviceName, peers: [])
-        let localSnap = GistSyncService.buildLocalSnapshot(from: tagged, deviceId: localDeviceId, deviceName: localDeviceName)
-
         Task {
             do {
+                let localSnap = await localSnapshotForSync()
                 let res = try await GistSyncService.syncWithGistAndReadManifest(token: tok, gistId: gid, localSnapshot: localSnap)
                 let peers = res.peers
                 self.cachedPeers = peers
@@ -1219,11 +1277,12 @@ final class UsageStore: ObservableObject {
         }
 
         let buckets: [(key: String, label: String, win: RateLimitWindowInfo?)] = [
-            ("openai-week", "OpenAI · Codex 每周限额", ov.rateLimit?.primary),
-            ("gemini-5h", "Google · Gemini 5 小时限额", ov.agyRateLimit?.primary),
-            ("gemini-week", "Google · Gemini 每周限额", ov.agyRateLimit?.secondary),
-            ("claude-5h", "Google · Claude & GPT 5 小时限额", ov.agyPartnerRateLimit?.primary),
-            ("claude-week", "Google · Claude & GPT 每周限额", ov.agyPartnerRateLimit?.secondary)
+            ("openai-5h", "OpenAI · Codex 5 小时限额", ov.rateLimit?.window(.fiveHours)),
+            ("openai-week", "OpenAI · Codex 每周限额", ov.rateLimit?.window(.weekly)),
+            ("gemini-5h", "Google · Gemini 5 小时限额", ov.agyRateLimit?.window(.fiveHours)),
+            ("gemini-week", "Google · Gemini 每周限额", ov.agyRateLimit?.window(.weekly)),
+            ("claude-5h", "Google · Claude & GPT 5 小时限额", ov.agyPartnerRateLimit?.window(.fiveHours)),
+            ("claude-week", "Google · Claude & GPT 每周限额", ov.agyPartnerRateLimit?.window(.weekly))
         ]
 
         var changed = isInitialSeed
@@ -1468,6 +1527,7 @@ final class UsageStore: ObservableObject {
     }
 
     func exportJSON() {
+        if page == .quotaHistory { exportQuotaHistory(); return }
         guard let snap = snapshot else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "token-usage-\(Formatters.dayFormatter.string(from: Date())).json"

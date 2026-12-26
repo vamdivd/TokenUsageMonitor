@@ -34,6 +34,25 @@ enum SnapshotRenderer {
         print("wrote \(path) \(Int(size.width))x\(Int(size.height))")
     }
 
+    static func runQuota(outDir: String, withPeers: Bool) {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        let store = UsageStore(autoStart: false)
+        let id = UserDefaults.standard.string(forKey: "syncDeviceId") ?? store.localDeviceId
+        let peers = withPeers ? GistSyncService.loadCachedPeers(excludingDeviceId: id) : []
+        store.loadSynchronously(simulatedPeers: peers)
+        store.page = .quotaHistory
+        for (pool, period, dark) in [(QuotaPool.codex, QuotaPeriod.weekly, false), (.gemini, .fiveHours, true)] {
+            store.historyPool = pool
+            store.historyPeriod = period
+            store.selectedCycleID = store.visibleCycles.first { $0.estimatedCapacity != nil }?.id
+            let h = 460 + CGFloat(max(4, min(12, store.visibleCycles.count))) * 55
+            render(QuotaHistoryPage(store: store), width: 955, height: h, dark: dark,
+                   path: "\(outDir)/quota-\(pool.rawValue).png")
+        }
+        exit(0)
+    }
+
     static func run(outDir: String) {
         NSApplication.shared.setActivationPolicy(.accessory)
         try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
@@ -64,6 +83,9 @@ enum SnapshotRenderer {
         store.reaggregateSynchronously()
 
         render(DashboardView(store: store), width: 1220, height: 820, dark: true, path: "\(outDir)/window-dark.png")
+        store.page = .quotaHistory
+        render(DashboardView(store: store), width: 1000, height: 660, dark: false, path: "\(outDir)/history-small.png")
+        store.page = .overview
         render(ProjectsPage(store: store), width: 1010, height: 620, dark: false, path: "\(outDir)/projects-light.png")
         render(SessionsPage(store: store), width: 1010, height: 620, dark: true, path: "\(outDir)/sessions-dark.png")
 

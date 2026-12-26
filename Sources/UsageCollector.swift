@@ -14,6 +14,8 @@ struct ModelRate {
 final class PricingResolver {
     private var defaultRate = ModelRate(input: 2.50, cachedInput: 0.25, cacheWrite: 3.125, output: 10.00)
     private var models: [String: ModelRate] = [:]
+    private var resolved: [String: ModelRate] = [:]
+    private let lock = NSLock()
 
     init() {
         reload()
@@ -32,6 +34,9 @@ final class PricingResolver {
               let json = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
             return
         }
+        lock.lock()
+        defer { lock.unlock() }
+        resolved.removeAll(keepingCapacity: true)
         if let defDict = json["default"] as? [String: Any] {
             defaultRate = Self.parseRate(defDict, fallback: defaultRate)
         }
@@ -53,6 +58,15 @@ final class PricingResolver {
     }
 
     func rate(for modelName: String) -> ModelRate {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = resolved[modelName] { return hit }
+        let rate = resolve(modelName)
+        resolved[modelName] = rate
+        return rate
+    }
+
+    private func resolve(_ modelName: String) -> ModelRate {
         let m = modelName.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if m.isEmpty { return defaultRate }
         if let exact = models[m] { return exact }
@@ -68,7 +82,13 @@ final class PricingResolver {
     }
 
     func estimate(model: String, uncachedIn: Int64, cacheRead: Int64, cacheWrite: Int64, output: Int64) -> (cost: Double, savings: Double) {
-        let r = rate(for: model)
+        rate(for: model).estimate(uncachedIn: uncachedIn, cacheRead: cacheRead, cacheWrite: cacheWrite, output: output)
+    }
+}
+
+extension ModelRate {
+    func estimate(uncachedIn: Int64, cacheRead: Int64, cacheWrite: Int64, output: Int64) -> (cost: Double, savings: Double) {
+        let r = self
         let cost = (
             Double(uncachedIn) * r.input +
             Double(cacheRead) * r.cachedInput +
@@ -106,7 +126,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         let nestingDepth: Int
     }
 
-    private static let cacheVersion = 6
+    private static let cacheVersion = 7
     private var fileCache: [String: FileCacheRecord] = [:]
     private let pricing = PricingResolver()
     private let isoFormatterFractional: ISO8601DateFormatter = {
@@ -150,9 +170,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
             || m.contains("o3-") || m.contains("o4-")
     }
 
-    init() {
-        loadDiskCache()
-    }
+    private var hasLoadedCache = false
 
     private func loadDiskCache() {
         guard let data = try? Data(contentsOf: Self.diskCacheURL),
@@ -243,13 +261,19 @@ final class UsageCollectorEngine: @unchecked Sendable {
               let enumerator = fm.enumerator(
                 at: URL(fileURLWithPath: rootDir),
                 includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
+                options: []
               ) else {
             return []
         }
         var results: [String] = []
         for case let fileURL as URL in enumerator {
-            if fileURL.pathExtension == "jsonl" {
+            // File providers sometimes mark every child of ~/.codex as hidden.
+            if fileURL.lastPathComponent.hasPrefix(".") {
+                enumerator.skipDescendants()
+                continue
+            }
+            if fileURL.pathExtension == "jsonl",
+               (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                 results.append(fileURL.path)
             }
         }
@@ -475,7 +499,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 }
 
                 if let rl = p["rate_limits"] as? [String: Any] {
-                    let planType = (rl["plan_type"] as? String) ?? "pro"
+                    // Separate named limits must not alter the account-wide history.
+                    if let id = rl["limit_id"] as? String, !id.isEmpty, id.lowercased() != "codex" { return }
+                    let planType = (rl["plan_type"] as? String) ?? "unknown"
                     let prim = Self.parseRLWindow(rl["primary"] as? [String: Any])
                     let sec = Self.parseRLWindow(rl["secondary"] as? [String: Any])
                     if prim != nil || sec != nil {
@@ -483,11 +509,13 @@ final class UsageCollectorEngine: @unchecked Sendable {
                             observedAt: evDate,
                             planType: planType,
                             limitName: (rl["limit_name"] as? String) ?? "",
-                            primary: prim,
-                            secondary: sec
+                            primary: prim ?? sec,
+                            secondary: prim != nil ? sec : nil
                         )
                     }
-                    if let pw = prim, let resetDate = pw.resetsAt {
+                    var seenWindows: Set<Int> = []
+                    for case let pw? in [prim, sec] {
+                        guard let resetDate = pw.resetsAt, seenWindows.insert(pw.windowMinutes).inserted else { continue }
                         quotaSamples.append(QuotaSamplePoint(
                             timestamp: evDate,
                             planType: planType,
@@ -522,7 +550,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
     private static func parseRLWindow(_ d: [String: Any]?) -> RateLimitWindowInfo? {
         guard let d = d else { return nil }
-        let pct = (d["used_percent"] as? NSNumber)?.doubleValue ?? 0.0
+        guard let pct = (d["used_percent"] as? NSNumber)?.doubleValue, (0...100).contains(pct) else { return nil }
         let wMin = (d["window_minutes"] as? NSNumber)?.intValue ?? 0
         var resetDate: Date?
         if let rEpoch = (d["resets_at"] as? NSNumber)?.doubleValue, rEpoch > 0 {
@@ -695,14 +723,24 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
     // MARK: Scan (file IO, cached & parallel)
 
+    static var codexHome: String {
+        let env = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? ""
+        if !env.isEmpty { return (env as NSString).expandingTildeInPath }
+        return (NSHomeDirectory() as NSString).appendingPathComponent(".codex")
+    }
+
     func scan(forceReloadAll: Bool = false) -> ScanResult {
         let t0 = CFAbsoluteTimeGetCurrent()
+        if !hasLoadedCache {
+            if !forceReloadAll { loadDiskCache() }
+            hasLoadedCache = true
+        }
         if forceReloadAll { fileCache.removeAll() }
         pricing.reload()
 
         let fm = FileManager.default
         let home = NSHomeDirectory()
-        let codexHome = (home as NSString).appendingPathComponent(".codex")
+        let codexHome = Self.codexHome
         let ducxHome = (home as NSString).appendingPathComponent(".ducxMax")
 
         struct Candidate {
@@ -782,7 +820,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 agyByUid[parsed.sessionId] = parsed
             }
         }
-        let changed = !stale.isEmpty || nextCache.count != fileCache.count
+        let changed = forceReloadAll || !stale.isEmpty || nextCache.count != fileCache.count
         fileCache = nextCache
         if changed { saveDiskCache() }
 
@@ -818,22 +856,32 @@ final class UsageCollectorEngine: @unchecked Sendable {
         }
 
         let quotaEst = computeQuotaEstimate(codexFiles: Array(codexByUid.values), latestRL: latestRL)
-        let agyFiles = Array(agyByUid.values)
         let (agyGeminiRL, agyPartnerRL, agyHistory) = fetchAndRecordAgyQuotas()
+        var geminiEvents: [UsageEvent] = [], partnerEvents: [UsageEvent] = []
+        if agyGeminiRL != nil || agyPartnerRL != nil {
+            for file in agyByUid.values {
+                for event in file.events {
+                    if Self.isAgyPartnerModel(event.model) { partnerEvents.append(event) }
+                    else { geminiEvents.append(event) }
+                }
+            }
+            geminiEvents.sort { $0.timestamp < $1.timestamp }
+            partnerEvents.sort { $0.timestamp < $1.timestamp }
+        }
         let agy5hQE = computeAgyWindowEstimate(
-            agyFiles: agyFiles, window: agyGeminiRL?.primary,
+            poolEvents: geminiEvents, window: agyGeminiRL?.primary,
             bucketId: "gemini-5h", isPartnerPool: false, history: agyHistory
         )
         let agyWeekQE = computeAgyWindowEstimate(
-            agyFiles: agyFiles, window: agyGeminiRL?.secondary,
+            poolEvents: geminiEvents, window: agyGeminiRL?.secondary,
             bucketId: "gemini-weekly", isPartnerPool: false, history: agyHistory
         )
         let partner5hQE = computeAgyWindowEstimate(
-            agyFiles: agyFiles, window: agyPartnerRL?.primary,
+            poolEvents: partnerEvents, window: agyPartnerRL?.primary,
             bucketId: "3p-5h", isPartnerPool: true, history: agyHistory
         )
         let partnerWeekQE = computeAgyWindowEstimate(
-            agyFiles: agyFiles, window: agyPartnerRL?.secondary,
+            poolEvents: partnerEvents, window: agyPartnerRL?.secondary,
             bucketId: "3p-weekly", isPartnerPool: true, history: agyHistory
         )
         return ScanResult(
@@ -846,7 +894,13 @@ final class UsageCollectorEngine: @unchecked Sendable {
             agyPartnerRateLimit: agyPartnerRL,
             agyPartnerQuotaEstimate: partner5hQE,
             agyPartnerWeeklyEstimate: partnerWeekQE,
-            elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+            quotaReadings: agyHistory.compactMap { p in
+                guard let period = QuotaPeriod(rawValue: p.windowMinutes) else { return nil }
+                return QuotaReading(pool: p.bucketId.hasPrefix("3p-") ? .partner : .gemini,
+                                    period: period, plan: p.planType, timestamp: p.timestamp,
+                                    reset: p.resetsAt, percent: p.usedPercent)
+            }
         )
     }
 
@@ -881,7 +935,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 let newCycle = abs(cur.resetsAt.timeIntervalSince(prev.resetsAt)) > 60
                 let changed = abs(cur.usedPercent - prev.usedPercent) >= 0.02
                 let heartbeat = cur.timestamp.timeIntervalSince(prev.timestamp) >= 1800
-                if newCycle || changed || heartbeat {
+                if cur.usedPercent == 0 && prev.usedPercent == 0 {
+                    kept[kept.count - 1] = cur
+                } else if newCycle || changed || heartbeat {
                     kept.append(cur)
                 } else if isLast {
                     kept[kept.count - 1] = cur
@@ -913,6 +969,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
             let lastForBucket = history.last(where: { $0.bucketId == bucketId })
             let shouldAppend: Bool = {
                 guard let last = lastForBucket else { return true }
+                if last.usedPercent == 0 && win.usedPercent == 0 {
+                    return snap.observedAt.timeIntervalSince(last.timestamp) >= 1800
+                }
                 if abs(last.resetsAt.timeIntervalSince(reset)) > 60 { return true }
                 if abs(last.usedPercent - win.usedPercent) >= 0.02 { return true }
                 return snap.observedAt.timeIntervalSince(last.timestamp) >= 1800
@@ -936,8 +995,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
         maybeAppend(bucketId: "3p-weekly", snap: partner, win: partner?.secondary)
 
         if changed {
-            let cutoff = Date().addingTimeInterval(-30 * 86400)
-            history = Array(history.filter { $0.timestamp >= cutoff }.suffix(4000))
+            let cutoff = Date().addingTimeInterval(-180 * 86400)
+            history = Array(history.filter { $0.timestamp >= cutoff }.suffix(40_000))
             try? FileManager.default.createDirectory(at: Self.agyQuotaHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let encoded = try? JSONEncoder().encode(history) {
                 try? encoded.write(to: Self.agyQuotaHistoryURL, options: .atomic)
@@ -1114,6 +1173,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         }
         candidateFiles.sort { $0.mtime > $1.mtime }
 
+        guard !candidateFiles.isEmpty else { return (nil, nil) }
         let sessionCfg = URLSessionConfiguration.ephemeral
         sessionCfg.timeoutIntervalForRequest = 1.2
         sessionCfg.timeoutIntervalForResource = 1.5
@@ -1222,7 +1282,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
     }
 
     private func computeAgyWindowEstimate(
-        agyFiles: [ParsedSessionFile],
+        poolEvents: [UsageEvent],
         window pw: RateLimitWindowInfo?,
         bucketId: String,
         isPartnerPool: Bool,
@@ -1238,10 +1298,6 @@ final class UsageCollectorEngine: @unchecked Sendable {
         }()
         let defaultTokPerUSD: Double = isPartnerPool ? 285_000.0 : 2_750_000.0
 
-        let poolEvents = agyFiles.flatMap(\.events).filter { ev in
-            Self.isAgyPartnerModel(ev.model) == isPartnerPool
-        }.sorted { $0.timestamp < $1.timestamp }
-
         let bucketHistory = history.filter { $0.bucketId == bucketId }
 
         func calibrateFromHistory(_ pts: [PersistedAgyBucketPoint]) -> (tokPerPct: Double, costPerPct: Double, span: Double)? {
@@ -1254,7 +1310,10 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 let dt = p1.timestamp.timeIntervalSince(p0.timestamp)
                 let dp = p1.usedPercent - p0.usedPercent
                 guard dt > 0, dt <= 1800, dp > 0.05, abs(p1.resetsAt.timeIntervalSince(p0.resetsAt)) <= 600 else { continue }
-                let slice = poolEvents.filter { $0.timestamp > p0.timestamp && $0.timestamp <= p1.timestamp.addingTimeInterval(5) }
+                let sortedEvents = poolEvents[...]
+                let from = sortedEvents.firstAfter(p0.timestamp)
+                let to = sortedEvents.firstAfter(p1.timestamp)
+                let slice = sortedEvents[from..<to]
                 if slice.isEmpty { continue }
                 let sTok = slice.reduce(Int64(0)) { $0 + $1.totalTokens }
                 let sCost = slice.reduce(0.0) { acc, ev in
@@ -1302,7 +1361,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         let winSec = TimeInterval(max(60, pw.windowMinutes) * 60)
         let cycleStart = activeReset.addingTimeInterval(-winSec)
 
-        let activeEvents = poolEvents.filter { $0.timestamp >= cycleStart && $0.timestamp <= activeReset }
+        let activeEvents = poolEvents[...].between(cycleStart, activeReset)
         let localTok = activeEvents.reduce(Int64(0)) { $0 + $1.totalTokens }
         let localCost = activeEvents.reduce(0.0) { acc, ev in
             acc + pricing.estimate(model: ev.model, uncachedIn: ev.uncachedInput, cacheRead: ev.cacheRead, cacheWrite: ev.cacheWrite, output: ev.output).cost
@@ -1385,7 +1444,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
             )
         }
 
-        let allSamples = codexFiles.flatMap(\.quotaSamples).sorted { $0.timestamp < $1.timestamp }
+        let allSamples = codexFiles.flatMap(\.quotaSamples)
+            .filter { $0.windowMinutes == pw.windowMinutes }
+            .sorted { $0.timestamp < $1.timestamp }
         if allSamples.isEmpty { return nil }
 
         func sampleCost(_ s: QuotaSamplePoint) -> Double {
@@ -1720,7 +1781,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
             agyPartnerRateLimit: mergedPartnerRL,
             agyPartnerQuotaEstimate: updatedPartnerQE,
             agyPartnerWeeklyEstimate: updatedPartnerWeeklyQE,
-            elapsedMs: localScan.elapsedMs
+            elapsedMs: localScan.elapsedMs,
+            quotaReadings: localScan.quotaReadings + GistSyncService.peerReadings(for: peers.filter { $0.deviceId != localDeviceId })
         )
     }
 
@@ -1794,6 +1856,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
         var sessionRows: [SessionRow] = []
         var automatedCount = 0
         var firstDataDay: Date?
+        let oldestNeeded = windowCutoff.map { min($0, d30Cutoff) }
+        var rates: [String: ModelRate] = [:]
 
         for item in scanResult.sessions {
             let prov = item.parsed.provider
@@ -1809,7 +1873,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
             var windowTokensForDevice: Int64 = 0
             var latestInWindow: Date?
             for ev in item.parsed.events {
-                if let c = windowCutoff, cal.startOfDay(for: ev.timestamp) < c { continue }
+                if let c = windowCutoff, ev.timestamp < c { continue }
                 windowTokensForDevice += ev.totalTokens
                 if latestInWindow == nil || ev.timestamp > latestInWindow! { latestInWindow = ev.timestamp }
             }
@@ -1842,9 +1906,21 @@ final class UsageCollectorEngine: @unchecked Sendable {
             let hasSubDrill = (targetDay != nil || hourFilter != nil || (modelFilter != nil && !modelFilter!.isEmpty))
 
             for ev in item.parsed.events {
-                let day = cal.startOfDay(for: ev.timestamp)
-                let hr = cal.component(.hour, from: ev.timestamp)
-                let (cost, savings) = pricing.estimate(model: ev.model, uncachedIn: ev.uncachedInput, cacheRead: ev.cacheRead, cacheWrite: ev.cacheWrite, output: ev.output)
+                if let c = oldestNeeded, ev.timestamp < c { continue }
+                // calendarUTC8 is a fixed offset (no DST). Derive day and hour from one delta.
+                let seconds = ev.timestamp.timeIntervalSince(todayStart)
+                let dayOffset = floor(seconds / 86_400) * 86_400
+                let day = todayStart.addingTimeInterval(dayOffset)
+                let hr = min(23, max(0, Int((seconds - dayOffset) / 3600)))
+                let rate: ModelRate
+                if let cached = rates[ev.model] {
+                    rate = cached
+                } else {
+                    rate = pricing.rate(for: ev.model)
+                    rates[ev.model] = rate
+                }
+                let (cost, savings) = rate.estimate(uncachedIn: ev.uncachedInput, cacheRead: ev.cacheRead,
+                                                    cacheWrite: ev.cacheWrite, output: ev.output)
                 if day == todayStart {
                     todayB.add(ev, cost: cost, savings: savings)
                     todayHourly[hr].bucket.add(ev, cost: cost, savings: savings)

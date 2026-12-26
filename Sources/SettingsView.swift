@@ -39,7 +39,7 @@ struct SettingsView: View {
                     Text("每 5 分钟").tag(300)
                 }
                 LabeledContent("Codex") {
-                    Text("~/.codex").foregroundStyle(.secondary)
+                    Text(UsageCollectorEngine.codexHome).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }
                 LabeledContent("Antigravity") {
                     Text("~/.gemini/antigravity").foregroundStyle(.secondary)
@@ -53,8 +53,8 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 520, height: min((store.isGitHubConnected || previewConnected) ? 830 : 745,
+                                       (NSScreen.main?.visibleFrame.height ?? 900) - 80))
     }
 
     // MARK: Unconnected One-Click Wizard
@@ -231,7 +231,7 @@ struct SettingsView: View {
             }
 
             LabeledContent("远端机器") {
-                Button("复制 Linux / 远端同步命令") {
+                Button("复制远端单次同步命令") {
                     store.copyRemoteSyncSetupCommand()
                 }
                 .controlSize(.small)
@@ -293,7 +293,7 @@ struct SettingsView: View {
         } header: {
             Text("多机同步")
         } footer: {
-            Text("已关联私密账本（\(store.gistId.prefix(8))…），仅上传按小时脱敏统计，不含任何对话正文与代码。其他机器连接同一 GitHub 账号会自动汇入。")
+            Text("同步内容包括按小时统计的用量、额度读数、设备名、项目路径、分支和脱敏标题。标题可能来自首条消息，连接前请确认这些信息可共享。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }

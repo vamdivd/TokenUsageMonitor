@@ -102,11 +102,12 @@ enum ChartStackMode: String, CaseIterable, Identifiable {
 }
 
 enum SidebarPage: String, CaseIterable, Identifiable, Hashable {
-    case overview, projects, sessions, models
+    case overview, quotaHistory, projects, sessions, models
     var id: String { rawValue }
     var title: String {
         switch self {
         case .overview: return "概览"
+        case .quotaHistory: return "额度历史"
         case .projects: return "项目"
         case .sessions: return "会话"
         case .models: return "模型"
@@ -115,6 +116,7 @@ enum SidebarPage: String, CaseIterable, Identifiable, Hashable {
     var symbol: String {
         switch self {
         case .overview: return "square.grid.2x2"
+        case .quotaHistory: return "clock.arrow.circlepath"
         case .projects: return "folder"
         case .sessions: return "text.bubble"
         case .models: return "cpu"
@@ -292,6 +294,10 @@ struct RateLimitSnapshot: Codable {
     let limitName: String
     let primary: RateLimitWindowInfo?
     let secondary: RateLimitWindowInfo?
+
+    func window(_ period: QuotaPeriod) -> RateLimitWindowInfo? {
+        [primary, secondary].compactMap { $0 }.first { $0.windowMinutes == period.rawValue }
+    }
 
     func peakEffectiveUsedPercent(now: Date = Date()) -> Double {
         let p = primary?.effectiveUsedPercent(now: now) ?? 0
@@ -479,6 +485,7 @@ struct ScanResult {
     let agyPartnerQuotaEstimate: QuotaTokenEstimate?
     let agyPartnerWeeklyEstimate: QuotaTokenEstimate?
     let elapsedMs: Double
+    var quotaReadings: [QuotaReading] = []
 }
 
 // MARK: - Aggregates

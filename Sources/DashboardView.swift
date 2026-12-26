@@ -18,22 +18,24 @@ struct DashboardView: View {
         }
         .navigationTitle(store.page?.title ?? "概览")
         .navigationSubtitle(subtitle)
-        .searchable(text: $store.search, placement: .toolbar, prompt: "搜索项目或会话")
+        .modifier(DashboardSearch(store: store))
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Picker("来源", selection: $store.providerFilter) {
-                    ForEach(ProviderFilter.allCases) { Text($0.label).tag($0) }
+            if store.page != .quotaHistory {
+                ToolbarItem(placement: .primaryAction) {
+                    Picker("来源", selection: $store.providerFilter) {
+                        ForEach(ProviderFilter.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    .help("筛选来源")
                 }
-                .pickerStyle(.menu)
-                .fixedSize()
-                .help("筛选来源")
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Picker("时间范围", selection: $store.daysWindow) {
-                    ForEach(DaysWindow.allCases) { Text($0.label).tag($0) }
+                ToolbarItem(placement: .primaryAction) {
+                    Picker("时间范围", selection: $store.daysWindow) {
+                        ForEach(DaysWindow.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .fixedSize()
                 }
-                .pickerStyle(.segmented)
-                .fixedSize()
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -51,6 +53,9 @@ struct DashboardView: View {
     private var subtitle: String {
         guard let s = store.snapshot else { return "正在读取本地日志…" }
         let upd = "更新于 \(Formatters.timeOnly.string(from: s.generatedAt))"
+        if store.page == .quotaHistory {
+            return "所有已连接设备 · UTC+8 · \(upd)"
+        }
         if s.devices.count > 1 {
             let devDesc = store.deviceFilter == "all"
                 ? "\(s.devices.count) 台设备"
@@ -61,11 +66,23 @@ struct DashboardView: View {
     }
 }
 
+private struct DashboardSearch: ViewModifier {
+    @ObservedObject var store: UsageStore
+    @ViewBuilder func body(content: Content) -> some View {
+        if store.page == .quotaHistory {
+            content
+        } else {
+            content.searchable(text: $store.search, placement: .toolbar, prompt: "搜索项目或会话")
+        }
+    }
+}
+
 struct DetailRouter: View {
     @ObservedObject var store: UsageStore
     var body: some View {
         switch store.page ?? .overview {
         case .overview: OverviewPage(store: store)
+        case .quotaHistory: QuotaHistoryPage(store: store)
         case .projects: ProjectsPage(store: store)
         case .sessions: SessionsPage(store: store)
         case .models: ModelsPage(store: store)
@@ -89,43 +106,45 @@ struct SidebarView: View {
                     Label(p.title, systemImage: p.symbol).tag(p)
                 }
             }
-            Section("数据源筛选") {
-                sourceFilterRow(filter: .all, name: "全部来源", subName: nil, dotColor: nil, count: cxCount + agCount)
-                sourceFilterRow(filter: .codex, name: "OpenAI", subName: "Codex", dotColor: Palette.codex, count: cxCount)
-                sourceFilterRow(filter: .antigravity, name: "Google", subName: "Antigravity", dotColor: Palette.agy, count: agCount)
-            }
-            if devices.count > 1 || store.deviceFilter != "all" {
-                Section("设备筛选") {
-                    let totalDevSessions = devices.reduce(0) { $0 + $1.sessionCount }
-                    deviceFilterRow(
-                        id: "all",
-                        name: "全部设备",
-                        symbol: "rectangle.stack",
-                        freshnessColor: nil,
-                        helpText: "汇总全部已连接设备",
-                        count: totalDevSessions
-                    )
-                    ForEach(devices) { dev in
-                        let isLinux = dev.platform.lowercased().contains("linux")
-                        let sym = isLinux ? "terminal" : (dev.isLocal ? "laptopcomputer" : "desktopcomputer")
-                        let freshColor: Color? = {
-                            if dev.isLocal { return nil }
-                            if dev.isStale() { return Color(nsColor: .systemOrange) }
-                            return Date().timeIntervalSince(dev.lastSyncedAt) < 7200
-                                ? Color(nsColor: .systemGreen)
-                                : Color.secondary.opacity(0.5)
-                        }()
-                        let tip = dev.isLocal
-                            ? "\(dev.deviceName) · 本机实时读取"
-                            : "\(dev.deviceName) (\(dev.platform)) · 上次同步 \(Formatters.relative(dev.lastSyncedAt))"
+            if store.page != .quotaHistory {
+                Section("数据源筛选") {
+                    sourceFilterRow(filter: .all, name: "全部来源", subName: nil, dotColor: nil, count: cxCount + agCount)
+                    sourceFilterRow(filter: .codex, name: "OpenAI", subName: "Codex", dotColor: Palette.codex, count: cxCount)
+                    sourceFilterRow(filter: .antigravity, name: "Google", subName: "Antigravity", dotColor: Palette.agy, count: agCount)
+                }
+                if devices.count > 1 || store.deviceFilter != "all" {
+                    Section("设备筛选") {
+                        let totalDevSessions = devices.reduce(0) { $0 + $1.sessionCount }
                         deviceFilterRow(
-                            id: dev.deviceId,
-                            name: dev.deviceName,
-                            symbol: sym,
-                            freshnessColor: freshColor,
-                            helpText: tip,
-                            count: dev.sessionCount
+                            id: "all",
+                            name: "全部设备",
+                            symbol: "rectangle.stack",
+                            freshnessColor: nil,
+                            helpText: "汇总全部已连接设备",
+                            count: totalDevSessions
                         )
+                        ForEach(devices) { dev in
+                            let isLinux = dev.platform.lowercased().contains("linux")
+                            let sym = isLinux ? "terminal" : (dev.isLocal ? "laptopcomputer" : "desktopcomputer")
+                            let freshColor: Color? = {
+                                if dev.isLocal { return nil }
+                                if dev.isStale() { return Color(nsColor: .systemOrange) }
+                                return Date().timeIntervalSince(dev.lastSyncedAt) < 7200
+                                    ? Color(nsColor: .systemGreen)
+                                    : Color.secondary.opacity(0.5)
+                            }()
+                            let tip = dev.isLocal
+                                ? "\(dev.deviceName) · 本机实时读取"
+                                : "\(dev.deviceName) (\(dev.platform)) · 上次同步 \(Formatters.relative(dev.lastSyncedAt))"
+                            deviceFilterRow(
+                                id: dev.deviceId,
+                                name: dev.deviceName,
+                                symbol: sym,
+                                freshnessColor: freshColor,
+                                helpText: tip,
+                                count: dev.sessionCount
+                            )
+                        }
                     }
                 }
             }

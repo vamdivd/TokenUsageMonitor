@@ -98,7 +98,7 @@ def normalize_project(raw_path: str) -> Tuple[str, str]:
     return (short, disp)
 
 
-def default_device_identity(custom_id: str = "", custom_name: str = "") -> Tuple[str, str]:
+def default_device_identity(custom_id: str = "", custom_name: str = "", *, persist: bool = True) -> Tuple[str, str]:
     cfg_dir = os.path.expanduser("~/.config/token-usage-monitor")
     id_file = os.path.join(cfg_dir, "device.json")
     saved: Dict[str, str] = {}
@@ -114,7 +114,7 @@ def default_device_identity(custom_id: str = "", custom_name: str = "") -> Tuple
     dev_id = "".join(c for c in dev_id.lower() if c.isalnum() or c == "-")[:24] or "dev"
     dev_name = custom_name or saved.get("device_name") or host
 
-    if dev_id != saved.get("device_id") or dev_name != saved.get("device_name"):
+    if persist and (dev_id != saved.get("device_id") or dev_name != saved.get("device_name")):
         try:
             os.makedirs(cfg_dir, exist_ok=True)
             with open(id_file, "w", encoding="utf-8") as f:
@@ -252,7 +252,7 @@ def _extract_codex_prompt(raw: str) -> str:
     return ""
 
 
-def collect_device_snapshot(device_id: str, device_name: str) -> Dict[str, Any]:
+def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: bool = True) -> Dict[str, Any]:
     codex_home = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
     ducx_home = os.path.expanduser("~/.ducxMax")
 
@@ -386,16 +386,27 @@ def collect_device_snapshot(device_id: str, device_name: str) -> Dict[str, Any]:
                                 peak_ctx = max(peak_ctx, tot)
                                 tc_evs.append((ep, cur_mod, unc, cr, cw, out, rsn))
                         rl = p.get("rate_limits")
-                        if isinstance(rl, dict) and isinstance(rl.get("primary"), dict):
-                            pw = rl["primary"]
-                            if latest_rl is None or ep >= latest_rl["observedAtEpoch"]:
-                                latest_rl = {
-                                    "observedAtEpoch": ep,
-                                    "planType": str(rl.get("plan_type") or "pro"),
-                                    "usedPercent": float(pw.get("used_percent") or 0.0),
-                                    "windowMinutes": int(pw.get("window_minutes") or 0),
-                                    "resetsAtEpoch": float(pw["resets_at"]) if pw.get("resets_at") else None,
-                                }
+                        if not isinstance(rl, dict) or str(rl.get("limit_id") or "codex").lower() != "codex":
+                            continue
+                        windows = [w for w in (rl.get("primary"), rl.get("secondary"))
+                                   if isinstance(w, dict) and isinstance(w.get("used_percent"), (int, float))
+                                   and 0 <= w["used_percent"] <= 100]
+                        if windows and (latest_rl is None or ep >= latest_rl["observedAtEpoch"]):
+                            pw = windows[0]
+                            latest_rl = {
+                                "observedAtEpoch": ep,
+                                "planType": str(rl.get("plan_type") or "unknown"),
+                                "usedPercent": float(pw["used_percent"]),
+                                "windowMinutes": int(pw.get("window_minutes") or 0),
+                                "resetsAtEpoch": float(pw["resets_at"]) if pw.get("resets_at") else None,
+                            }
+                            if len(windows) == 2:
+                                sw = windows[1]
+                                latest_rl.update({
+                                    "secondaryUsedPercent": float(sw["used_percent"]),
+                                    "secondaryWindowMinutes": int(sw.get("window_minutes") or 0),
+                                    "secondaryResetsAtEpoch": float(sw["resets_at"]) if sw.get("resets_at") else None,
+                                })
 
             evs = tur_evs if tur_evs else tc_evs
             if not evs:
@@ -490,7 +501,7 @@ def collect_device_snapshot(device_id: str, device_name: str) -> Dict[str, Any]:
 
     sys_name = platform.system()
     plat = "macOS" if sys_name == "Darwin" else (sys_name or "Linux")
-    agy_gem_rl, agy_3p_rl = query_local_agy_quotas()
+    agy_gem_rl, agy_3p_rl = query_local_agy_quotas() if query_daemon else (None, None)
     return {
         "schemaVersion": SCHEMA_VERSION,
         "deviceId": device_id,
@@ -544,7 +555,7 @@ def discover_existing_gist(headers: Dict[str, str]) -> str:
     best_id, best_score, best_upd = "", -1, ""
     for it in items if isinstance(items, list) else []:
         gid = it.get("id") or ""
-        if not gid:
+        if not gid or it.get("public") is not False or "Private App Release Channel" in (it.get("description") or ""):
             continue
         desc = it.get("description") or ""
         files = it.get("files") or {}
@@ -585,7 +596,13 @@ def sync_to_gist(token: str, gist_id: str, snapshot: Dict[str, Any]) -> Tuple[st
             },
         }
     else:
+        if not re.fullmatch(r"[0-9a-fA-F]+", clean_id):
+            raise ValueError("Gist ID 格式无效")
         url = f"https://api.github.com/gists/{clean_id}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as response:
+            meta = json.load(response)
+        if meta.get("public") is not False or "Private App Release Channel" in (meta.get("description") or ""):
+            raise ValueError("无法确认这是私密同步账本，已停止上传")
         method = "PATCH"
         payload = {"files": {fname: {"content": content}}}
 
@@ -599,7 +616,7 @@ def sync_to_gist(token: str, gist_id: str, snapshot: Dict[str, Any]) -> Tuple[st
         if k.startswith(FILE_PREFIX) and k.endswith(".json") and k != fname:
             raw_c = meta.get("content")
             if (meta.get("truncated") or not raw_c) and meta.get("raw_url"):
-                r2 = urllib.request.Request(meta["raw_url"], headers=headers, method="GET")
+                r2 = urllib.request.Request(meta["raw_url"], headers={"User-Agent": headers["User-Agent"]}, method="GET")
                 with urllib.request.urlopen(r2, timeout=20) as resp2:
                     raw_c = resp2.read().decode("utf-8")
             if raw_c:
@@ -618,8 +635,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="仅在本地生成并打印快照摘要，不发起网络请求")
     args = p.parse_args(argv)
 
-    dev_id, dev_name = default_device_identity(args.device_id, args.device_name)
-    snap = collect_device_snapshot(dev_id, dev_name)
+    dev_id, dev_name = default_device_identity(args.device_id, args.device_name, persist=not args.dry_run)
+    snap = collect_device_snapshot(dev_id, dev_name, query_daemon=not args.dry_run)
     raw_bytes = len(json.dumps(snap, ensure_ascii=False).encode("utf-8"))
     print(f"[本机快照] 设备={dev_name} ({dev_id}) | 会话={len(snap['sessions'])} 个 | 快照体积={raw_bytes / 1024:.1f} KB")
 
