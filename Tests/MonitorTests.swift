@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 // Standalone test executable for the same Command Line Tools used by the app.
 @main enum MonitorTests {
@@ -101,6 +102,13 @@ import Foundation
         let peer = GistSyncService.buildLocalSnapshot(from: raw, deviceId: "peer", deviceName: "peer")
         let merged = engine.mergeWithPeers(localScan: raw, localDeviceId: "local", localDeviceName: "local", peers: [peer])
         expect(merged.sessions.count == 1 && merged.sessions[0].isLocalDevice, "preserve exact local copy")
+        let older = GistSyncService.buildLocalSnapshot(from: scan([event(now, 1)], []), deviceId: "a", deviceName: "A")
+        let newer = GistSyncService.buildLocalSnapshot(from: scan([event(now.addingTimeInterval(1), 2)], []), deviceId: "b", deviceName: "B")
+        for order in [[newer, older], [older, newer]] {
+            let combined = engine.mergeWithPeers(localScan: scan([], []), localDeviceId: "local",
+                                                 localDeviceName: "local", peers: order)
+            expect(combined.sessions.count == 1 && combined.sessions.first?.deviceId == "b", "stable peer tie-break")
+        }
     }
 
     static func checkFiles() throws {
@@ -121,9 +129,163 @@ import Foundation
         expect(raw.sessions[0].parsed.quotaSamples.count == 4, "both window samples, no unrelated pools")
         expect(raw.rateLimit?.window(.weekly)?.usedPercent == 40 && raw.rateLimit?.window(.fiveHours)?.usedPercent == 25, "independent windows")
         expect(raw.quotaEstimate?.localExactTokens == 300, "secondary not added to primary")
+        let primary = raw.rateLimit!.primary!
+        let selected = QuotaHistory.current(in: history(raw), pool: .codex, window: primary)
+        expect(selected?.period == .fiveHours && selected?.recordedTokens == 300, "menu links to exact active window")
+        expect(QuotaHistory.current(in: history(raw), pool: .gemini, window: primary) == nil &&
+               QuotaHistory.current(in: history(raw), pool: .codex, window: primary, now: primary.resetsAt!) == nil,
+               "menu excludes other pools and expired cycles")
         let rows = history(raw)
         expect(rows.count == 2 && rows.allSatisfy { $0.recordedTokens == 300 }, "dual history without double counting")
         expect(history(UsageCollectorEngine().scan()).map(\.recordedTokens) == [300, 300], "disk cache round-trip")
+    }
+
+    static func checkIncrementalScan() throws {
+        let dir = URL(fileURLWithPath: UsageCollectorEngine.codexHome).appendingPathComponent("sessions")
+        let file = dir.appendingPathComponent("live.jsonl")
+        let t = Int(now.timeIntervalSince1970) - 60
+        let header = """
+        {"type":"session_meta","payload":{"id":"active","cwd":"/test","git":{"branch":"dev"}}}
+        {"type":"turn_context","payload":{"model":"gpt-5"}}
+        {"type":"event_msg","payload":{"type":"user_message","message":"Start"}}
+        """ + "\n"
+        func count(_ total: Int) -> String {
+            #"{"type":"event_msg","timestamp":\#(t),"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":\#(total)},"last_token_usage":{"input_tokens":90,"output_tokens":10}},"rate_limits":{"primary":{"used_percent":3,"window_minutes":300,"resets_at":\#(t+12000)}}}}"# + "\n"
+        }
+        func record(_ n: Int) -> String {
+            #"{"type":"token_usage_record","timestamp":\#(t),"payload":{"usage":{"input_tokens":\#(n)}}}"# + "\r\n"
+        }
+        func append(_ text: String) throws {
+            let writer = try FileHandle(forWritingTo: file)
+            defer { try? writer.close() }
+            try writer.seekToEnd()
+            try writer.write(contentsOf: Data(text.utf8))
+        }
+        func current(_ raw: ScanResult) -> ParsedSessionFile {
+            guard let match = raw.sessions.first(where: { $0.parsed.filePath.hasSuffix("/live.jsonl") }) else {
+                fatalError("Missing session among \(raw.sessions.map { $0.parsed.filePath })")
+            }
+            return match.parsed
+        }
+        try (header + count(100)).write(to: file, atomically: true, encoding: .utf8)
+        let first = UsageCollectorEngine().scan()
+        expect(first.statistics.cached == 1 && first.statistics.parsed == 1 && !first.statistics.diskWriteFailed,
+               "one new session with a cached neighbor")
+        try append(count(100) + count(200))
+        let engine = UsageCollectorEngine()
+        let second = engine.scan()
+        expect(second.statistics.resumed == 1 && current(second).events.count == 2, "resume after restart, skip repeated total")
+        expect(current(second).quotaSamples.count == 3 && current(second).events.last?.model == "gpt-5",
+               "preserve model and old quota samples")
+        try append(#"{"type":"turn_context","payload":{"model":"o3"}}"# + "\n" + record(45))
+        let third = engine.scan()
+        expect(third.statistics.resumed == 1 && current(third).events.map(\.totalTokens) == [45],
+               "explicit usage supersedes fallback across appends")
+        try append(record(50) + count(300))
+        let fourth = engine.scan()
+        let parsed = current(fourth)
+        expect(fourth.statistics.resumed == 1 && parsed.events.map(\.totalTokens) == [45, 50] &&
+               parsed.quotaSamples.count == 4 && parsed.events.last?.model == "o3", "continued explicit usage and quotas")
+        expect(parsed.sessionId == "active" && parsed.cwd == "/test" && parsed.gitBranch == "dev" &&
+               parsed.firstUserSnippet == "Start", "metadata survives restarts")
+        let full = engine.scan(forceReloadAll: true)
+        let json = JSONEncoder()
+        json.outputFormatting = [.sortedKeys]
+        let same = try json.encode(parsed) == json.encode(current(full))
+        expect(full.statistics.parsed == 2 && same, "incremental result matches full parse")
+        let pending = record(78)
+        try append(String(pending.prefix(30)))
+        expect(current(engine.scan()).events.count == 2, "unflushed partial row")
+        try append(String(pending.dropFirst(30)))
+        let complete = engine.scan()
+        expect(complete.statistics.parsed == 1 && current(complete).events.map(\.totalTokens) == [45, 50, 78],
+               "split line completed without counting twice")
+        let writer = try FileHandle(forWritingTo: file)
+        try writer.truncate(atOffset: 0)
+        try writer.write(contentsOf: Data((header + String(repeating: record(1), count: 30)).utf8))
+        try writer.close()
+        let rewritten = engine.scan()
+        expect(rewritten.statistics.parsed == 1 && current(rewritten).events.count == 30, "larger same-inode rewrite")
+        try Data(record(12).utf8).write(to: file)
+        let short = engine.scan()
+        expect(short.statistics.parsed == 1 && current(short).events.map(\.totalTokens) == [12], "truncated log")
+        try Data(record(13).utf8).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: current(short).fileMtime], ofItemAtPath: file.path)
+        expect(current(engine.scan()).events.map(\.totalTokens) == [13], "replacement with matching mtime and size")
+        try FileManager.default.removeItem(at: file)
+        expect(engine.scan().sessions.count == 1 && SessionCache()?.load()[parsed.filePath] == nil, "cache row deleted")
+    }
+
+    static func checkRecordedUsage() throws {
+        let root = URL(fileURLWithPath: UsageCollectorEngine.codexHome).appendingPathComponent("sessions")
+        let file = root.appendingPathComponent("test.jsonl")
+        let t = Int(now.timeIntervalSince1970) - 300
+        func poll(_ percent: Int, _ offset: Int) -> String {
+            #"{"type":"event_msg","timestamp":\#(t + offset),"payload":{"type":"token_count","rate_limits":{"plan_type":"pro","primary":{"used_percent":\#(percent),"window_minutes":300,"resets_at":\#(t+11000)}}}}"# + "\n"
+        }
+        func call(_ amount: Int, _ offset: Int) -> String {
+            #"{"type":"token_usage_record","timestamp":\#(t + offset),"payload":{"model":"gpt-5","usage":{"input_tokens":\#(amount)}}}"# + "\n"
+        }
+        let source = call(70, -1) + poll(5, 0) + call(250, 1) + poll(30, 2) + call(40, 3)
+        try Data(source.utf8).write(to: file, options: .atomic)
+        let engine = UsageCollectorEngine()
+        let raw = engine.scan()
+        let row = history(raw).first
+        expect(raw.quotaEstimate?.localExactTokens == 360 && row?.localTokens == 360,
+               "include calls that did not report rate limits")
+        expect(raw.quotaEstimate?.tokensPerPercent == 10 && row?.estimatedCapacity == 1000,
+               "only the 250 measured tokens inform the 25 percentage points")
+        try Data((source + call(60, 4)).utf8).write(to: file, options: .atomic)
+        let peer = GistSyncService.buildLocalSnapshot(from: engine.scan(), deviceId: "other", deviceName: "Mac")
+        let combined = engine.mergeWithPeers(localScan: raw, localDeviceId: "local", localDeviceName: "A", peers: [peer])
+        let combinedRow = QuotaHistory.cycles(local: raw, merged: combined, now: now).first
+        expect(combined.quotaEstimate?.localExactTokens == 0 && combined.quotaEstimate?.syncedPeersExactTokens == 420 &&
+               combinedRow?.recordedTokens == 420, "richer peer must replace partial local count in both views")
+        expect(combined.quotaEstimate?.tokensPerPercent == nil, "hourly overlap excluded from local calibration")
+        for (folder, count) in [("antigravity", 2), ("antigravity-cli", 1)] {
+            let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(
+                ".gemini/\(folder)/brain/test/.system_generated/logs/transcript.jsonl")
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let lines = (1...count).map { #"{"step_index":\#($0),"input_tokens":5}"# }.joined(separator: "\n")
+            try Data(lines.utf8).write(to: url)
+        }
+        let next = engine.scan()
+        expect(next.sessions.count == 2 && next.sessions.first { $0.parsed.provider == "antigravity" }?.parsed.events.count == 2,
+               "match desktop and CLI by session id within provider")
+    }
+
+    static func checkCacheRecovery() throws {
+        let fm = FileManager.default
+        let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let url = dir.appendingPathComponent("TokenUsageMonitor/parse-cache-v8.sqlite")
+        guard url.path.contains("TokenUsageTests.") else { fatalError("unexpected test cache path") }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+            fatalError("missing test database")
+        }
+        defer { sqlite3_close(db) }
+        func run(_ sql: String) {
+            precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        }
+        run("UPDATE sessions SET record = X'00' WHERE path LIKE '%/test.jsonl'")
+        // If a normal scan rewrites either healthy row, the transaction fails.
+        run("""
+            CREATE TRIGGER protect_healthy_rows BEFORE INSERT ON sessions
+            WHEN NEW.path LIKE '%/transcript.jsonl'
+            BEGIN SELECT RAISE(ABORT, 'test failure'); END
+            """)
+        let engine = UsageCollectorEngine()
+        let repaired = engine.scan()
+        expect(repaired.statistics.cached == 2 && repaired.statistics.parsed == 1 &&
+               !repaired.statistics.diskWriteFailed && SessionCache()?.load().count == 3,
+               "a corrupt row is repaired without rewriting neighbors")
+        let interrupted = engine.scan(forceReloadAll: true)
+        expect(interrupted.statistics.diskWriteFailed && interrupted.sessions.count == 2 &&
+               SessionCache()?.load().count == 3, "failed full replacement rolls back and preserves live results")
+        run("DROP TRIGGER protect_healthy_rows")
+        let recovered = engine.scan()
+        expect(!recovered.statistics.diskWriteFailed && recovered.statistics.cached == 3 &&
+               UsageCollectorEngine().scan().statistics.cached == 3, "retry after storage becomes writable")
     }
 
     static func checkSync() async throws {
@@ -141,6 +303,15 @@ import Foundation
         GistSyncService.saveCachedPeers([reporting], excludingDeviceId: "local")
         expect(GistSyncService.peerReadings(for: [peer]).count == 2, "historical dual windows persisted once")
         expect(GistSyncService.peerReadings(for: []).isEmpty, "disconnected peer history excluded")
+        let short = scan([event(now, 11, "gemini-4")], [], provider: "antigravity")
+        let long = scan([event(now, 11, "gemini-4"), event(now, 19, "gemini-4")], [], provider: "antigravity")
+        var fuller = GistSyncService.buildLocalSnapshot(from: long, deviceId: "peer", deviceName: "Mac")
+        fuller.agyRateLimit = synced
+        let joined = UsageCollectorEngine().mergeWithPeers(localScan: short, localDeviceId: "local",
+                                                          localDeviceName: "A", peers: [fuller])
+        expect(joined.agyQuotaEstimate?.localExactTokens == 0 && joined.agyQuotaEstimate?.syncedPeersExactTokens == 30,
+               "Gemini window excludes superseded local copy")
+        expect(joined.agyWeeklyQuotaEstimate?.syncedPeersExactTokens == 30, "independent weekly peer count")
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubProtocol.self]
         let session = URLSession(configuration: config)
@@ -158,6 +329,22 @@ import Foundation
         StubProtocol.peer = String(decoding: try JSONEncoder().encode(peer), as: UTF8.self)
         try await sync()
         expect(GistSyncService.loadCachedPeers(excludingDeviceId: "local").first?.deviceId == "peer", "valid peer decoded")
+        func previous(_ age: Double, rate: SyncedRateLimit? = nil) throws -> String {
+            let snap = DeviceSyncSnapshot(schemaVersion: local.schemaVersion, deviceId: local.deviceId,
+                    deviceName: local.deviceName, platform: local.platform, exportedAtEpoch: local.exportedAtEpoch - age,
+                    rateLimit: rate, sessions: local.sessions)
+            return String(decoding: try JSONEncoder().encode(snap), as: UTF8.self)
+        }
+        StubProtocol.local = try previous(60)
+        let refreshed = try await GistSyncService.syncWithGistAndReadManifest(token: "test", gistId: "abc",
+                                                                              localSnapshot: local, session: session)
+        expect(StubProtocol.patches == 2 && refreshed.peers.first?.deviceId == "peer", "unchanged uses GET only")
+        StubProtocol.local = try previous(3600)
+        try await sync()
+        expect(StubProtocol.patches == 3, "hourly heartbeat")
+        StubProtocol.local = try previous(60, rate: synced)
+        try await sync()
+        expect(StubProtocol.patches == 4, "changed quota sent immediately")
     }
 
     static func main() async throws {
@@ -166,7 +353,12 @@ import Foundation
         try checkCycles()
         checkAggregation()
         try checkFiles()
+        try checkIncrementalScan()
+        try checkRecordedUsage()
+        try checkCacheRecovery()
         try await checkSync()
+        try await checkUpdates()
+        try checkSwap()
         print("Swift: \(checked) checks passed")
     }
 }
@@ -175,6 +367,7 @@ private final class StubProtocol: URLProtocol {
     static var privateTarget = false
     static var patches = 0
     static var peer: String?
+    static var local: String?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -183,6 +376,9 @@ private final class StubProtocol: URLProtocol {
             Self.patches += 1
             let meta: [String: Any] = ["content": Self.peer ?? "{", "truncated": Self.peer == nil]
             result["files"] = ["token-usage-device-peer.json": meta]
+        } else if let local = Self.local {
+            result["files"] = ["token-usage-device-local.json": ["content": local],
+                               "token-usage-device-peer.json": ["content": Self.peer ?? "{}"]]
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

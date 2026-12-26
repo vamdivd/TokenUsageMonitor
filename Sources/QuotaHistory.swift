@@ -107,8 +107,30 @@ enum QuotaHistory {
         var peer: [UsageEvent] = []
     }
 
-    // Compare only short, contiguous local bursts. A synchronized hour bucket cannot tell
-    // us which minute a peer was active, so exclude the whole overlapping hour from the fit.
+    /// Both the overview and history calibrate from the same time ranges.
+    /// Count events in (first reading, last reading], including calls without quota data.
+    static func measureBursts(_ points: [(timestamp: Date, percent: Double)], events: ArraySlice<UsageEvent>,
+                              peers: ArraySlice<UsageEvent>, visit: (Double, ArraySlice<UsageEvent>) -> Void) {
+        guard points.count > 1 else { return }
+        var left = 0
+        for right in 1...points.count {
+            if right < points.count {
+                let gap = points[right].timestamp.timeIntervalSince(points[right - 1].timestamp)
+                if gap <= 1800 && points[right].percent >= points[right - 1].percent - 0.02 { continue }
+            }
+            let first = points[left], last = points[right - 1]
+            left = right
+            let span = last.percent - first.percent
+            guard span >= 1, last.timestamp > first.timestamp else { continue }
+            // An hourly summary cannot reveal the precise time of a peer's calls.
+            let peer = peers.firstAfter(first.timestamp.addingTimeInterval(-1800))
+            if peer < peers.endIndex && peers[peer].timestamp.addingTimeInterval(-1800) <= last.timestamp { continue }
+            let start = events.firstAfter(first.timestamp)
+            let end = events.firstAfter(last.timestamp)
+            if start < end { visit(span, events[start..<end]) }
+        }
+    }
+
     private struct Sample {
         var tokens: Int64 = 0
         var points: Double = 0
@@ -116,18 +138,9 @@ enum QuotaHistory {
         var output: Int64 = 0
         var models: [String: Int64] = [:]
 
-        mutating func add(_ burst: ArraySlice<QuotaReading>, events: ArraySlice<UsageEvent>,
-                          peers: ArraySlice<UsageEvent>) {
-            guard let first = burst.first, let last = burst.last, last.timestamp > first.timestamp else { return }
-            let span = last.percent - first.percent
-            guard span >= 1.0 else { return }
-            let left = peers.firstAfter(first.timestamp.addingTimeInterval(-1800))
-            if left < peers.endIndex && peers[left].timestamp.addingTimeInterval(-1800) <= last.timestamp { return }
-            let start = events.firstAfter(first.timestamp)
-            let end = events.firstAfter(last.timestamp)
-            guard start < end else { return }
+        mutating func add(_ span: Double, events: ArraySlice<UsageEvent>) {
             var added: Int64 = 0
-            for e in events[start..<end] {
+            for e in events {
                 added += e.totalTokens
                 cached += e.cacheRead
                 output += e.output
@@ -177,6 +190,15 @@ enum QuotaHistory {
             guard let best = models.max(by: { $0.value < $1.value }),
                   Double(best.value) >= Double(tokens) * 0.8 else { return nil }
             return best.key
+        }
+    }
+
+    static func current(in cycles: [QuotaCycle], pool: QuotaPool, window: RateLimitWindowInfo,
+                        now: Date = Date()) -> QuotaCycle? {
+        guard let reset = window.resetsAt, reset > now else { return nil }
+        return cycles.first {
+            $0.pool == pool && $0.period.rawValue == window.windowMinutes &&
+                $0.start <= now && now < $0.end && abs($0.reset.timeIntervalSince(reset)) <= 60
         }
     }
 
@@ -250,15 +272,10 @@ enum QuotaHistory {
                     // Synced events are represented at the midpoint of each hour.
                     let peers = peerUsage[...].between(start, end)
                     var sample = Sample()
-                    let precise = points.filter { !$0.remote }
-                    var left = 0
-                    for j in precise.indices.dropFirst() {
-                        let gap = precise[j].timestamp.timeIntervalSince(precise[j - 1].timestamp)
-                        if gap <= 1800 && precise[j].percent >= precise[j - 1].percent - 0.02 { continue }
-                        sample.add(precise[left..<j], events: usage, peers: peerUsage[...])
-                        left = j
+                    let precise = points.filter { !$0.remote }.map { ($0.timestamp, $0.percent) }
+                    measureBursts(precise, events: usage, peers: peerUsage[...]) { span, measured in
+                        sample.add(span, events: measured)
                     }
-                    sample.add(precise[left...], events: usage, peers: peerUsage[...])
                     let coarse = sample.points < 20 ? Sample.hourly(points, usage: usage, peers: peers) : nil
                     if let coarse { sample = coarse }
                     let localTokens = usage.reduce(Int64(0)) { $0 + $1.totalTokens }

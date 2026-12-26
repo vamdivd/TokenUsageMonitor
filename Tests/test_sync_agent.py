@@ -44,6 +44,40 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(snap["rateLimit"]["secondaryResetsAtEpoch"], 4567)
         self.assertEqual(snap["sessions"][0]["hourlyBuckets"][0]["calls"], 1)
 
+    def test_duplicate_session_prefers_more_calls_then_newer_file(self):
+        for home, steps in [("antigravity", 2), ("antigravity-cli", 1)]:
+            path = self.home / ".gemini" / home / "brain/same/.system_generated/logs/transcript.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text("".join(json.dumps({"step_index": i, "input_tokens": 5}) + "\n" for i in range(steps)))
+        for base, timestamp, value in [("sessions", 200, 33), ("archived_sessions", 100, 10)]:
+            path = self.home / "codex" / base / "same.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"type": "token_usage_record", "payload": {"usage": {"input_tokens": value}}}))
+            os.utime(path, (timestamp, timestamp))
+        rows = agent.collect_device_snapshot("dev", "test", query_daemon=False)["sessions"]
+        self.assertEqual(len(rows), 2)
+        by_provider = {s["provider"]: s["hourlyBuckets"][0] for s in rows}
+        self.assertEqual(by_provider["codex"]["uncachedInput"], 33)
+        self.assertEqual(by_provider["antigravity"]["calls"], 2)
+
+    def test_unchanged_get_still_reads_peers_and_refreshes_hourly(self):
+        local = agent.collect_device_snapshot("dev", "test", query_daemon=False)
+        previous = dict(local, exportedAtEpoch=local["exportedAtEpoch"] - 60)
+        remote = {"id": "abc", "public": False, "files": {
+            "token-usage-device-dev.json": {"content": json.dumps(previous)},
+            "token-usage-device-peer.json": {"content": json.dumps({"deviceId": "peer"})},
+        }}
+        with patch("urllib.request.urlopen", return_value=response(remote)) as urlopen:
+            _, peers = agent.sync_to_gist("fake", "abc", local)
+            self.assertEqual(peers, [{"deviceId": "peer"}])
+            self.assertEqual(urlopen.call_count, 1)
+            self.assertEqual(urlopen.call_args[0][0].get_method(), "GET")
+        for change in [{"deviceName": "new"}, {"rateLimit": {"usedPercent": 5}},
+                       {"exportedAtEpoch": previous["exportedAtEpoch"] + 3600}]:
+            with patch("urllib.request.urlopen", side_effect=[response(remote), response(remote)]) as urlopen:
+                agent.sync_to_gist("fake", "abc", dict(local, **change))
+                self.assertEqual(urlopen.call_args[0][0].get_method(), "PATCH")
+
     def test_discover_filters_public_and_update_channels(self):
         data = [{"id": "abc", "description": agent.GIST_MARKER, "public": True},
                 {"id": "123", "description": agent.GIST_MARKER + " · Private App Release Channel", "public": False},

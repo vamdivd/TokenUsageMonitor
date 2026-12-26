@@ -2,6 +2,16 @@
 
 原生 SwiftUI + Swift Charts macOS 菜单栏与桌面应用，支持统一监控 **OpenAI（Codex 含历史归档）** 与 **Google（Antigravity 桌面端 + CLI）** 的本机及多机共享 Token 消耗、账号额度周期与会话上下文诊断。
 
+## v1.7.1 · 日志续读、多机统计与升级保护
+
+- **菜单栏**　下拉面板的 Codex 周限额与 5 小时限额旁会显示本轮已记录的 Token 简写。悬停可看完整数字，点击数字直达对应周期详情。窗口已过期或缺少用量时不展示数字。
+- **刷新**　设置 → 本地数据现在显示扫描耗时与文件数量。「缓存」表示文件未变，「续读」表示已核对旧内容并只解析新增的 Codex 记录，「重读」包括新文件和需要完整解析的日志。「待读」表示读取失败或文件在扫描时发生变化。可用「重新索引」从原始日志重建本机缓存。
+- **存储**　首次启动会在应用支持目录建立 `parse-cache-v8.sqlite`。每个日志单独保存，后续只写入有变化的行。保留旧版 JSON 缓存以便回退。续读时仍会对之前的字节计算 SHA-256。日志被截断、替换、改写，或上次末行未换行时，会完整解析。Antigravity 文件发生变化后仍按完整文件处理。
+- **用量**　Codex 概览从周期内的调用记录计算已记录 Token。没有额度百分比的调用也计入，首次和末次观测之外的用量不参与校准。当前周期样本不足 5 个百分点时，概览可沿用同套餐、同窗口的历史校准值。额度历史页只用该轮样本估算满额。
+- **多机**　Mac 和 Python 采集端按来源与会话 ID 去重，优先保留调用更多的副本，调用数相同则取修改时间较新的副本。合并设备时，调用数相同优先保留本机精确时间。只有导出时间改变且上次上传未满一小时时，若能从 Gist 读到完整的本机快照，则跳过本次写入，照常读取其他设备、备注和版本信息。新的额度观测仍会触发写入。
+- **升级**　安装前重新读取版本清单，核对私密通道、分片编号和长度、压缩包大小、SHA-256、应用标识、版本、架构与签名。若清单已撤回或无法读取，取消安装。替换失败或 macOS 拒绝启动请求时尝试恢复旧包。启动请求已被接受后发生的运行时崩溃不在回退范围内。
+- **信任范围**　发布分片采用 Base64 编码。现有构建使用本地临时签名，清单和分片均由同一 GitHub 账号控制。完整性校验不能独立认证发布者，请只连接自己信任的账本和更新通道。
+
 ## v1.7.0 · 额度历史
 
 从菜单栏的时钟按钮或主窗口侧栏打开「额度历史」。选择 Codex、Gemini 或 Claude & GPT，再按每周、5 小时切换。点选一行可以查看本机和已同步设备的 Token 数、估算满额、所用样本及与上一轮的差值。横条按当前列表中最大的估算满额缩放。没有上报的窗口不会凭空补齐。
@@ -48,6 +58,7 @@ Sources/
   QuotaHistory.swift      # 周期归组、样本校准及可比性判断
   QuotaHistoryView.swift  # 额度历史与逐轮对比
   UsageCollector.swift    # 只读解析 Codex / Antigravity 日志与额度接口
+  SessionCache.swift      # 逐日志 SQLite 缓存与 Codex 续读状态
   UsageStore.swift        # 状态管理、定时刷新、下钻与同步/升级编排
   DashboardView.swift     # 主窗口（侧边栏、概览图表、项目/会话/模型页与诊断抽屉）
   PopoverView.swift       # 状态栏图标与下拉面板
@@ -64,6 +75,7 @@ Resources/
 scripts/
   build_common.sh         # 共用构建、签名与安装步骤
   test.sh                 # 运行 Swift 与 Python 离线回归测试
+  benchmark.sh            # 在临时目录生成 201 个模拟日志，测量扫描与追加开销
   build_app.sh            # 本机架构快速编译并安装至 ~/Applications
   package_dmg.sh          # 编译 arm64 + x86_64 通用二进制并打包 Universal DMG
   publish_update.py       # 打包并推送最新 .app 至私密 Gist 更新通道
@@ -98,11 +110,17 @@ dist/TokenUsageMonitor.app/Contents/MacOS/TokenUsageMonitor --snapshot-quota /tm
 # 离线测试使用临时目录、模拟日志和模拟 GitHub 响应，需要 Python 3.8+
 bash scripts/test.sh
 
+# 额外核验构建产物的应用标识、版本和可用架构
+bash scripts/test.sh "$PWD/dist/TokenUsageMonitor.app"
+
+# 独立性能测试，测量初次扫描、无变化刷新、连续 7 次追加的中位耗时、重启后读取
+bash scripts/benchmark.sh
+
 # 离屏渲染各视图 PNG 截图
 ~/Applications/TokenUsageMonitor.app/Contents/MacOS/TokenUsageMonitor --snapshot /tmp/shots
 ```
 
-两个构建脚本默认会安装到 `~/Applications`。构建过程使用系统临时目录签名，避免同步目录在签名时加入 Finder 元数据。安装包采用本地临时签名，未经 Apple 公证。首次运行 v1.7.0 会重建日志解析缓存，不会改写原始日志。
+两个构建脚本默认会安装到 `~/Applications`。构建过程使用系统临时目录签名，避免同步目录在签名时加入 Finder 元数据。安装包采用本地临时签名，未经 Apple 公证。首次运行 v1.7.1 会重建日志解析缓存，不会改写原始日志。
 
 历史导出按时间倒序排列。日期使用 ISO 8601，`period` 以分钟表示，界面按 UTC+8 展示。`recordedTokens` 是已记录数量，`estimatedCapacity` 是估算满额，`rawChangePercent` 是原始变化百分比，`changePercent` 仅在两轮可比较时出现。估算不可用时省略相应字段。
 

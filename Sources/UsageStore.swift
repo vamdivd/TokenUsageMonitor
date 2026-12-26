@@ -194,6 +194,10 @@ final class UsageStore: ObservableObject {
     private let engine = UsageCollectorEngine()
     private let worker = DispatchQueue(label: "token-usage-monitor.worker", qos: .userInitiated)
     private var rawLocalScan: ScanResult?
+    var lastScanSummary: String {
+        guard let raw = rawLocalScan else { return "等待首次扫描" }
+        return "\(raw.statistics.summary) · \(Int(raw.elapsedMs.rounded())) ms"
+    }
     private var lastMergedScan: ScanResult?
     private var cachedPeers: [DeviceSyncSnapshot] = []
     private var timer: Timer?
@@ -1045,7 +1049,7 @@ final class UsageStore: ObservableObject {
                 UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "lastGistSyncEpoch")
                 self.gistStatusIsError = false
                 self.gistStatusText = peers.isEmpty
-                    ? "本机快照已上传（暂未发现其他设备文件）"
+                    ? "本机快照已同步（暂未发现其他设备文件）"
                     : "同步完成 · 已汇总本机与另外 \(peers.count) 台设备"
                 self.rebuildMergedScanAndAggregate()
             } catch {
@@ -1099,7 +1103,7 @@ final class UsageStore: ObservableObject {
     }
 
     func installAvailableUpdate() {
-        guard !isUpdatingApp, let cachedManifest = availableUpdate else { return }
+        guard !isUpdatingApp, !isPublishingUpdate, availableUpdate != nil else { return }
         let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tok.isEmpty else {
             updateStatusIsError = true
@@ -1113,47 +1117,29 @@ final class UsageStore: ObservableObject {
 
         Task {
             do {
-                var targetManifest = cachedManifest
-                if !gid.isEmpty, let fresh = try? await GistSyncService.fetchReleaseManifestOnly(token: tok, gistId: gid) {
-                    self.applyFetchedManifest(fresh)
-                    if AppUpdater.isRemoteNewer(fresh) {
-                        targetManifest = fresh
-                    } else {
-                        self.updateStatusIsError = false
-                        self.updateStatusText = "当前已是最新版本 v\(AppUpdater.currentVersion)"
-                        self.isUpdatingApp = false
-                        return
-                    }
-                }
-
                 let stageReporter: @Sendable (String) -> Void = { stageMsg in
                     Task { @MainActor in
+                        guard self.isUpdatingApp else { return }
                         self.updateStatusIsError = false
                         self.updateStatusText = stageMsg
                     }
                 }
-
-                do {
-                    try await AppUpdater.downloadVerifyAndInstall(
-                        manifest: targetManifest,
-                        token: tok,
-                        onStage: stageReporter
-                    )
-                } catch AppUpdateError.checksumMismatch {
-                    // Retry once after refreshing manifest in case another device republished chunks mid-flight
-                    if !gid.isEmpty {
-                        self.updateStatusText = "检测到云端包刚更新，正在拉取最新清单并重试…"
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        if let refreshed = try? await GistSyncService.fetchReleaseManifestOnly(token: tok, gistId: gid) {
-                            self.applyFetchedManifest(refreshed)
-                            targetManifest = refreshed
-                        }
+                for attempt in 0...1 {
+                    let fresh = try await GistSyncService.fetchReleaseManifestOnly(token: tok, gistId: gid)
+                    self.applyFetchedManifest(fresh)
+                    guard let fresh else { throw AppUpdateError.invalidManifest }
+                    guard AppUpdater.isRemoteNewer(fresh) else {
+                        self.updateStatusText = "当前已是最新版本 v\(AppUpdater.currentVersion)"
+                        self.isUpdatingApp = false
+                        return
                     }
-                    try await AppUpdater.downloadVerifyAndInstall(
-                        manifest: targetManifest,
-                        token: tok,
-                        onStage: stageReporter
-                    )
+                    do {
+                        try await AppUpdater.downloadVerifyAndInstall(manifest: fresh, token: tok, onStage: stageReporter)
+                        return
+                    } catch AppUpdateError.checksumMismatch where attempt == 0 {
+                        self.updateStatusText = "安装包摘要不匹配，正在重新获取清单…"
+                        try await Task.sleep(nanoseconds: 1_500_000_000)
+                    }
                 }
             } catch {
                 self.updateStatusIsError = true

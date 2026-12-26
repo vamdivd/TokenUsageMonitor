@@ -38,6 +38,12 @@ struct SettingsView: View {
                     Text("每分钟").tag(60)
                     Text("每 5 分钟").tag(300)
                 }
+                LabeledContent("上次扫描") {
+                    Text(store.lastScanSummary).font(.caption).foregroundStyle(.secondary)
+                    Button("重新索引") { store.refresh(force: true) }
+                        .disabled(store.isRefreshing)
+                        .help("重新读取全部本机日志并重建解析缓存，保留原始日志和额度历史。")
+                }
                 LabeledContent("Codex") {
                     Text(UsageCollectorEngine.codexHome).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }

@@ -125,6 +125,12 @@ enum Entry {
             let scan2 = engine.scan()
             let out: [String: Any] = [
                 "matched_sessions": s.matchedSessions,
+                "scan_cached_files": scan1.statistics.cached,
+                "scan_resumed_files": scan1.statistics.resumed,
+                "scan_reparsed_files": scan1.statistics.parsed,
+                "scan_unreadable_files": scan1.statistics.unreadable,
+                "cache_write_failed": scan1.statistics.diskWriteFailed,
+                "rescan_cached_files": scan2.statistics.cached,
                 "scan_ms": (scan1.elapsedMs * 10).rounded() / 10,
                 "rescan_ms": (scan2.elapsedMs * 10).rounded() / 10,
                 "total_tokens_30d": s.summary.totalTokens,

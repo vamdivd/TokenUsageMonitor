@@ -1089,7 +1089,7 @@ struct OverviewContent: View {
                 HStack(spacing: 15) {
                     QuotaRing(
                         percent: pct,
-                        localPercent: qe?.localUsedPercent,
+                        localPercent: qe?.tokensPerPercent == nil ? nil : qe?.localUsedPercent,
                         syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0,
                         baseColor: Palette.codex,
                         lineWidth: 8
@@ -1114,7 +1114,11 @@ struct OverviewContent: View {
                     } else {
                         VStack(alignment: .leading, spacing: 7) {
                             kv("周期", w.windowLabel)
-                            kv("套餐", rl.planType.uppercased())
+                            if let qe, qe.localExactTokens + qe.syncedPeersExactTokens > 0 {
+                                kv("已记录", Formatters.tokens(qe.localExactTokens + qe.syncedPeersExactTokens) + " Token")
+                            } else {
+                                kv("套餐", rl.planType.uppercased())
+                            }
                             kv("重置", w.resetsAt.map { Formatters.dateTimeShort.string(from: $0) } ?? "-")
                         }
                     }
@@ -1610,7 +1614,7 @@ struct OverviewContent: View {
             Text(k)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .frame(width: 28, alignment: .leading)
+                .frame(width: 38, alignment: .leading)
             Text(v)
                 .font(.system(size: 12, weight: .medium))
                 .monospacedDigit()

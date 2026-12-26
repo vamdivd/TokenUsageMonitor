@@ -342,6 +342,43 @@ struct PopoverView: View {
         .padding(.leading, 3)
     }
 
+    private func codexWindowLine(_ window: RateLimitWindowInfo) -> some View {
+        let cycle = QuotaHistory.current(in: store.quotaCycles, pool: .codex, window: window)
+        let used = window.effectiveUsedPercent()
+        return HStack(spacing: 6) {
+            Text(window.limitTitle)
+                .font(.system(size: 11.5, weight: .medium))
+            if let cycle, cycle.recordedTokens > 0 {
+                Button {
+                    store.historyPool = cycle.pool
+                    store.historyPeriod = cycle.period
+                    store.selectedCycleID = cycle.id
+                    store.page = .quotaHistory
+                    store.openDashboard()
+                } label: {
+                    Text("\(Formatters.tokens(cycle.recordedTokens)) Token")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Palette.codex)
+                        .monospacedDigit()
+                }
+                .buttonStyle(.plain)
+                .help("本轮已记录 \(Formatters.integer(Int(cycle.recordedTokens))) Token · 查看本轮详情和上轮对比")
+                .layoutPriority(1)
+            }
+            Text("· \(cycle == nil ? resetLine(window) : window.shortCountdownText())")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .help(resetLine(window))
+            Spacer(minLength: 2)
+            Text(Formatters.percent(used, digits: 0))
+                .font(.system(size: 12.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(Palette.quota(used, base: Palette.codex))
+                .layoutPriority(1)
+        }
+        .lineLimit(1)
+    }
+
     private func popoverOpenAISection(
         rl: RateLimitSnapshot,
         w: RateLimitWindowInfo,
@@ -354,32 +391,14 @@ struct PopoverView: View {
 
             popoverNestedBlock(accentColor: tint) {
                 if let secondary = rl.secondary {
-                    HStack {
-                        Text(secondary.limitTitle)
-                        Text("· \(resetLine(secondary))").foregroundStyle(.secondary)
-                        Spacer()
-                        Text(Formatters.percent(secondary.effectiveUsedPercent(), digits: 0)).monospacedDigit()
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
+                    codexWindowLine(secondary)
                     InlineBar(ratio: secondary.effectiveUsedPercent() / 100,
                               color: Palette.quota(secondary.effectiveUsedPercent()), height: 5.5)
                 }
-                HStack(spacing: 6) {
-                    Text(w.limitTitle)
-                        .font(.system(size: 11.5, weight: .medium))
-                    Text("· \(resetLine(w))")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(Formatters.percent(pct, digits: 0))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(tint)
-                }
+                codexWindowLine(w)
                 SplitQuotaBar(
                     totalPercent: pct,
-                    localPercent: qe?.localUsedPercent,
+                    localPercent: qe?.tokensPerPercent == nil ? nil : qe?.localUsedPercent,
                     syncedPeersPercent: qe?.syncedPeersUsedPercent ?? 0,
                     color: tint,
                     height: 5.5
@@ -415,6 +434,10 @@ struct PopoverView: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                } else if let qe, qe.localExactTokens + qe.syncedPeersExactTokens > 0 {
+                    Text("额度样本不足，暂不估算剩余 Token")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
                 }
             }
         }

@@ -8,6 +8,8 @@ enum AppUpdateError: LocalizedError {
     case missingToken
     case missingSyncGist
     case httpError(Int, String)
+    case invalidManifest
+    case unexpectedBundle
     case malformedReleaseGist
     case checksumMismatch(expected: String, actual: String)
     case unpackFailed
@@ -25,6 +27,10 @@ enum AppUpdateError: LocalizedError {
             return "尚未关联私密同步账本"
         case .httpError(let code, let msg):
             return "下载更新包失败 (\(code)): \(msg)"
+        case .invalidManifest:
+            return "更新清单缺失、已撤回或格式异常，请重新检查更新"
+        case .unexpectedBundle:
+            return "应用标识、版本或处理器架构与当前更新不符，已停止安装"
         case .malformedReleaseGist:
             return "云端更新包分片不完整或格式异常"
         case .checksumMismatch(let exp, let act):
@@ -51,9 +57,29 @@ enum AppUpdater {
         Int((Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1") ?? 1
     }
 
+    static let maxZipBytes = 60 * 1024 * 1024
+
+    private static func versionParts(_ version: String) -> [Int]? {
+        let fields = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(fields.count), fields.allSatisfy({ field in
+            !field.isEmpty && field.allSatisfy { $0.isASCII && $0.isNumber }
+        }) else { return nil }
+        let parts = fields.compactMap { Int($0) }
+        return parts.count == fields.count ? parts : nil
+    }
+
+    static func validManifest(_ manifest: ReleaseManifest) -> Bool {
+        guard manifest.schemaVersion == 1, versionParts(manifest.version) != nil, manifest.build > 0,
+              (1...maxZipBytes).contains(manifest.zipSizeBytes),
+              !manifest.releaseGistId.isEmpty, manifest.releaseGistId.allSatisfy({ $0.isHexDigit }),
+              manifest.sha256.count == 64, manifest.sha256.allSatisfy({ $0.isHexDigit }) else { return false }
+        let encodedLength = ((manifest.zipSizeBytes + 2) / 3) * 4
+        return manifest.chunkCount == (encodedLength + chunkSizeChars - 1) / chunkSizeChars
+    }
+
     static func isRemoteNewer(_ manifest: ReleaseManifest) -> Bool {
-        let curParts = parseSemver(currentVersion)
-        let remParts = parseSemver(manifest.version)
+        guard validManifest(manifest), let curParts = versionParts(currentVersion),
+              let remParts = versionParts(manifest.version) else { return false }
         for i in 0..<max(curParts.count, remParts.count) {
             let c = i < curParts.count ? curParts[i] : 0
             let r = i < remParts.count ? remParts[i] : 0
@@ -62,10 +88,30 @@ enum AppUpdater {
         return manifest.build > currentBuild
     }
 
-    private static func parseSemver(_ s: String) -> [Int] {
-        s.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-            .split(separator: ".")
-            .map { Int($0) ?? 0 }
+    static func matchesBundle(_ url: URL, manifest: ReleaseManifest) -> Bool {
+        guard let bundle = Bundle(url: url), let info = bundle.infoDictionary,
+              info["CFBundleIdentifier"] as? String == "com.growthos.token-usage-monitor",
+              info["CFBundleExecutable"] as? String == "TokenUsageMonitor",
+              info["CFBundleShortVersionString"] as? String == manifest.version,
+              info["CFBundleVersion"] as? String == String(manifest.build),
+              let executable = bundle.executableURL,
+              executable.resolvingSymlinksInPath().path == url.deletingLastPathComponent().resolvingSymlinksInPath()
+                .appendingPathComponent("TokenUsageMonitor.app/Contents/MacOS/TokenUsageMonitor").path,
+              FileManager.default.isExecutableFile(atPath: executable.path) else { return false }
+        #if arch(arm64)
+        let arch = CPU_TYPE_ARM64
+        #else
+        let arch = CPU_TYPE_X86_64
+        #endif
+        return bundle.executableArchitectures?.contains(NSNumber(value: arch)) == true
+    }
+
+    private static func isPrivateRelease(_ obj: [String: Any]) -> Bool {
+        let description = obj["description"] as? String ?? ""
+        let files = obj["files"] as? [String: Any] ?? [:]
+        return obj["public"] as? Bool == false &&
+            (description.contains(releaseGistMarker) || files["00-RELEASE.md"] != nil) &&
+            !files.keys.contains { $0.hasPrefix("token-usage-device-") }
     }
 
     private static func sha256Hex(_ data: Data) -> String {
@@ -96,6 +142,7 @@ enum AppUpdater {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else { throw AppUpdateError.missingToken }
 
+        guard isRemoteNewer(manifest) else { throw AppUpdateError.invalidManifest }
         let targetAppURL = Bundle.main.bundleURL
         guard targetAppURL.pathExtension == "app" else {
             throw AppUpdateError.notRunningFromAppBundle
@@ -117,8 +164,11 @@ enum AppUpdater {
 
         onStage("正在解压并验证应用包签名…")
         let fm = FileManager.default
-        let workDir = fm.temporaryDirectory.appendingPathComponent("TokenUsageMonitor-Update-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        // Keep both app bundles on the same volume for the two renames.
+        let workDir = parentDir.appendingPathComponent(".TokenUsageMonitor-Update-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var handedOff = false
+        defer { if !handedOff { try? fm.removeItem(at: workDir) } }
 
         let zipURL = workDir.appendingPathComponent("update.zip")
         let unpackDir = workDir.appendingPathComponent("unpacked", isDirectory: true)
@@ -126,24 +176,16 @@ enum AppUpdater {
         try zipData.write(to: zipURL, options: .atomic)
 
         guard runTool("/usr/bin/ditto", ["-x", "-k", zipURL.path, unpackDir.path]) == 0 else {
-            try? fm.removeItem(at: workDir)
             throw AppUpdateError.unpackFailed
         }
 
         let stagedAppURL = unpackDir.appendingPathComponent("TokenUsageMonitor.app", isDirectory: true)
-        let stagedBin = stagedAppURL.appendingPathComponent("Contents/MacOS/TokenUsageMonitor")
-        guard fm.isExecutableFile(atPath: stagedBin.path) else {
-            try? fm.removeItem(at: workDir)
-            throw AppUpdateError.unpackFailed
-        }
-
-        _ = runTool("/usr/bin/xattr", ["-cr", stagedAppURL.path])
-        guard runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedAppURL.path]) == 0 else {
-            try? fm.removeItem(at: workDir)
+        guard matchesBundle(stagedAppURL, manifest: manifest) else { throw AppUpdateError.unexpectedBundle }
+        guard runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", stagedAppURL.path]) == 0 else {
             throw AppUpdateError.signatureInvalid
         }
 
-        onStage("校验通过，正在原子替换应用并自动重启…")
+        onStage("校验通过，正在替换应用并自动重启…")
         try launchDetachedSwapAndRestart(
             currentPID: ProcessInfo.processInfo.processIdentifier,
             targetAppPath: targetAppURL.path,
@@ -151,69 +193,64 @@ enum AppUpdater {
             workDirPath: workDir.path
         )
 
+        handedOff = true
         await MainActor.run {
             NSApp.terminate(nil)
         }
     }
 
-    static func downloadAndAssembleZip(manifest: ReleaseManifest, token: String) async throws -> Data {
-        let gistId = GistSyncService.normalizeGistId(manifest.releaseGistId)
-        guard !gistId.isEmpty else { throw AppUpdateError.malformedReleaseGist }
-
-        let url = URL(string: "https://api.github.com/gists/\(gistId)")!
+    static func downloadAndAssembleZip(manifest: ReleaseManifest, token: String,
+                                       session: URLSession = .shared) async throws -> Data {
+        guard validManifest(manifest),
+              let url = URL(string: "https://api.github.com/gists/\(manifest.releaseGistId)") else {
+            throw AppUpdateError.invalidManifest
+        }
         let req = makeGitHubRequest(url: url, method: "GET", token: token)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             let msg = String(data: data.prefix(160), encoding: .utf8) ?? "HTTP \(code)"
             throw AppUpdateError.httpError(code, msg)
         }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let files = obj["files"] as? [String: [String: Any]] else {
+              isPrivateRelease(obj), let files = obj["files"] as? [String: [String: Any]],
+              files.keys.filter({ $0.hasPrefix(chunkPrefix) && $0.hasSuffix(".b64") }).count == manifest.chunkCount else {
             throw AppUpdateError.malformedReleaseGist
         }
 
-        let partKeys = files.keys
-            .filter { $0.hasPrefix(chunkPrefix) && $0.hasSuffix(".b64") }
-            .sorted()
-        guard !partKeys.isEmpty, partKeys.count == max(1, manifest.chunkCount) else {
-            throw AppUpdateError.malformedReleaseGist
-        }
-
-        var combinedB64 = ""
-        combinedB64.reserveCapacity(manifest.zipSizeBytes * 4 / 3 + 1024)
-
-        for key in partKeys {
-            guard let meta = files[key] else { throw AppUpdateError.malformedReleaseGist }
-            let truncated = (meta["truncated"] as? Bool) ?? false
-            let declaredSize = meta["size"] as? Int
-            var chunkText = meta["content"] as? String
-            let sizeMismatch = declaredSize.map { (chunkText?.utf8.count ?? 0) != $0 } ?? false
-
-            if (truncated || chunkText == nil || sizeMismatch),
-               let rawStr = meta["raw_url"] as? String,
-               let rawURL = URL(string: rawStr) {
-                // Note: Secret Gist raw_url embeds capability hash; do not attach api.github.com Bearer token to raw host
-                var rawReq = URLRequest(url: rawURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-                rawReq.setValue("TokenUsageMonitor-Updater/1.6", forHTTPHeaderField: "User-Agent")
-                let (rawData, rawResp) = try await URLSession.shared.data(for: rawReq)
-                guard ((rawResp as? HTTPURLResponse)?.statusCode ?? 0) == 200 else {
-                    throw AppUpdateError.malformedReleaseGist
-                }
-                chunkText = String(data: rawData, encoding: .utf8)
-            }
-
-            guard let text = chunkText, !text.isEmpty else {
+        // The publisher splits Base64 at a multiple of four. Decode each chunk
+        // directly into the ZIP buffer instead of retaining a second full string.
+        let totalChars = ((manifest.zipSizeBytes + 2) / 3) * 4
+        var zip = Data()
+        zip.reserveCapacity(manifest.zipSizeBytes)
+        for index in 0..<manifest.chunkCount {
+            let name = String(format: "%@%02d.b64", chunkPrefix, index)
+            let expected = min(chunkSizeChars, totalChars - index * chunkSizeChars)
+            guard let meta = files[name], (meta["size"] as? Int ?? expected) == expected else {
                 throw AppUpdateError.malformedReleaseGist
             }
-            combinedB64.append(text)
+            let encoded: Data
+            if meta["truncated"] as? Bool != true,
+               let text = meta["content"] as? String, text.utf8.count == expected {
+                encoded = Data(text.utf8)
+            } else {
+                guard let raw = meta["raw_url"] as? String, let url = URL(string: raw),
+                      url.scheme == "https", url.host == "gist.githubusercontent.com" else {
+                    throw AppUpdateError.malformedReleaseGist
+                }
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+                request.setValue("TokenUsageMonitor-Updater/1.7", forHTTPHeaderField: "User-Agent")
+                let (bytes, response) = try await session.data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200, bytes.count == expected else {
+                    throw AppUpdateError.malformedReleaseGist
+                }
+                encoded = bytes
+            }
+            guard let chunk = Data(base64Encoded: encoded) else { throw AppUpdateError.malformedReleaseGist }
+            zip.append(chunk)
         }
-
-        guard let zipData = Data(base64Encoded: combinedB64, options: [.ignoreUnknownCharacters]),
-              !zipData.isEmpty else {
-            throw AppUpdateError.malformedReleaseGist
-        }
-        return zipData
+        guard zip.count == manifest.zipSizeBytes else { throw AppUpdateError.malformedReleaseGist }
+        return zip
     }
 
     // MARK: Publish Current Local .app Bundle to Private Release Gist (One-Click Push from Dev Mac)
@@ -236,7 +273,8 @@ enum AppUpdater {
             throw AppUpdateError.notRunningFromAppBundle
         }
 
-        onStage("正在打包当前通用版应用并计算 SHA-256…")
+        let (syncURL, _) = try await GistSyncService.privateSyncTarget(token: cleanToken, gistId: cleanSyncId)
+        onStage("正在打包当前应用并计算 SHA-256…")
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("TokenUsageMonitor-Publish-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
@@ -244,7 +282,7 @@ enum AppUpdater {
 
         let zipURL = workDir.appendingPathComponent("TokenUsageMonitor.zip")
         guard runTool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appURL.path, zipURL.path]) == 0,
-              let zipData = try? Data(contentsOf: zipURL), !zipData.isEmpty else {
+              let zipData = try? Data(contentsOf: zipURL), (1...maxZipBytes).contains(zipData.count) else {
             throw AppUpdateError.unpackFailed
         }
 
@@ -258,7 +296,7 @@ enum AppUpdater {
             idx = end
         }
 
-        onStage("正在上传 \(chunks.count) 个加密分片至私密更新 Gist…")
+        onStage("正在上传 \(chunks.count) 个分片至私密更新 Gist…")
         var releaseGistId = GistSyncService.normalizeGistId(existingReleaseGistId ?? "")
         if releaseGistId.isEmpty {
             releaseGistId = (try? await discoverExistingReleaseGist(token: cleanToken)) ?? ""
@@ -295,7 +333,6 @@ enum AppUpdater {
             ]
         ]
         let patchBody = try JSONSerialization.data(withJSONObject: patchPayload)
-        let syncURL = URL(string: "https://api.github.com/gists/\(cleanSyncId)")!
         let req = makeGitHubRequest(url: syncURL, method: "PATCH", token: cleanToken, body: patchBody)
         let (rData, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -315,7 +352,7 @@ enum AppUpdater {
         }
         for item in list {
             let desc = (item["description"] as? String) ?? ""
-            if desc.contains(releaseGistMarker), let gid = item["id"] as? String, !gid.isEmpty {
+            if isPrivateRelease(item), desc.contains(releaseGistMarker), let gid = item["id"] as? String, !gid.isEmpty {
                 return gid
             }
         }
@@ -340,19 +377,23 @@ enum AppUpdater {
         }
 
         if !existingGistId.isEmpty {
-            // Clean up any leftover higher-index chunks from older larger releases
-            let getReq = makeGitHubRequest(url: URL(string: "https://api.github.com/gists/\(existingGistId)")!, method: "GET", token: token)
-            if let (gData, gResp) = try? await URLSession.shared.data(for: getReq),
-               ((gResp as? HTTPURLResponse)?.statusCode ?? 0) == 200,
-               let gObj = try? JSONSerialization.jsonObject(with: gData) as? [String: Any],
-               let oldFiles = gObj["files"] as? [String: Any] {
-                for oldKey in oldFiles.keys where oldKey.hasPrefix(chunkPrefix) && filesPayload[oldKey] == nil {
-                    filesPayload[oldKey] = NSNull()
-                }
+            guard existingGistId.allSatisfy({ $0.isHexDigit }),
+                  let releaseURL = URL(string: "https://api.github.com/gists/\(existingGistId)") else {
+                throw AppUpdateError.malformedReleaseGist
+            }
+            let getReq = makeGitHubRequest(url: releaseURL, method: "GET", token: token)
+            let (gData, gResp) = try await URLSession.shared.data(for: getReq)
+            guard (gResp as? HTTPURLResponse)?.statusCode == 200,
+                  let gObj = try? JSONSerialization.jsonObject(with: gData) as? [String: Any],
+                  isPrivateRelease(gObj), let oldFiles = gObj["files"] as? [String: Any] else {
+                throw AppUpdateError.malformedReleaseGist
+            }
+            for oldKey in oldFiles.keys where oldKey.hasPrefix(chunkPrefix) && filesPayload[oldKey] == nil {
+                filesPayload[oldKey] = NSNull()
             }
 
             let body = try JSONSerialization.data(withJSONObject: ["files": filesPayload])
-            let req = makeGitHubRequest(url: URL(string: "https://api.github.com/gists/\(existingGistId)")!, method: "PATCH", token: token, body: body)
+            let req = makeGitHubRequest(url: releaseURL, method: "PATCH", token: token, body: body)
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(code) else {
@@ -386,8 +427,8 @@ enum AppUpdater {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: launchPath)
         p.arguments = args
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
         do {
             try p.run()
             p.waitUntilExit()
@@ -397,44 +438,51 @@ enum AppUpdater {
         }
     }
 
+    // Keep the old app until Launch Services accepts the new one. If the restore
+    // itself fails, leave the backup in the staging directory for manual recovery.
+    static let swapScript = """
+        OLD_PID="$1"
+        TARGET="$2"
+        STAGED="$3"
+        WORK="$4"
+        OPEN="$5"
+        BACKUP="$WORK/previous.app"
+        i=0
+        while kill -0 "$OLD_PID" 2>/dev/null; do
+            if [ "$i" -ge 100 ]; then
+                /bin/rm -rf "$WORK"
+                exit 1
+            fi
+            /bin/sleep 0.1
+            i=$((i + 1))
+        done
+        if ! /bin/mv "$TARGET" "$BACKUP"; then
+            /bin/rm -rf "$WORK"
+            exit 1
+        fi
+        if /bin/mv "$STAGED" "$TARGET"; then
+            if "$OPEN" "$TARGET"; then
+                /bin/rm -rf "$WORK"
+                exit 0
+            fi
+            /bin/mv "$TARGET" "$WORK/failed.app" || exit 1
+        fi
+        if /bin/mv "$BACKUP" "$TARGET"; then
+            "$OPEN" "$TARGET"
+            /bin/rm -rf "$WORK"
+        fi
+        exit 1
+        """
+
     private static func launchDetachedSwapAndRestart(
         currentPID: Int32,
         targetAppPath: String,
         stagedAppPath: String,
         workDirPath: String
     ) throws {
-        let backupPath = targetAppPath + ".updating-backup"
-        let script = """
-        OLD_PID="$1"
-        TARGET_APP="$2"
-        STAGED_APP="$3"
-        BACKUP_APP="$4"
-        WORK_DIR="$5"
-
-        i=0
-        while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do
-            sleep 0.1
-            i=$((i + 1))
-        done
-
-        rm -rf "$BACKUP_APP"
-        if mv "$TARGET_APP" "$BACKUP_APP"; then
-            if ditto "$STAGED_APP" "$TARGET_APP"; then
-                xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true
-                rm -rf "$BACKUP_APP" "$WORK_DIR"
-                open "$TARGET_APP"
-                exit 0
-            else
-                rm -rf "$TARGET_APP"
-                mv "$BACKUP_APP" "$TARGET_APP"
-            fi
-        fi
-        open "$TARGET_APP"
-        rm -rf "$WORK_DIR"
-        """
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", script, "updater", "\(currentPID)", targetAppPath, stagedAppPath, backupPath, workDirPath]
+        proc.arguments = ["-c", swapScript, "updater", "\(currentPID)", targetAppPath, stagedAppPath, workDirPath, "/usr/bin/open"]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()

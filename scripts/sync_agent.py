@@ -294,7 +294,14 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
         except Exception:
             pass
 
-    sessions_out: List[Dict[str, Any]] = []
+    by_session: Dict[Tuple[str, str], Tuple[int, float, Dict[str, Any]]] = {}
+
+    def keep_session(record: Dict[str, Any], count: int, modified: float) -> None:
+        key = record["provider"], record["sessionId"]
+        previous = by_session.get(key)
+        if previous is None or (count, modified) > previous[:2]:
+            by_session[key] = count, modified, record
+
     latest_rl: Optional[Dict[str, Any]] = None
 
     # 2. Scan Codex JSONLs
@@ -306,7 +313,6 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
     if os.path.isdir(ducx_home) and os.path.realpath(ducx_home) != os.path.realpath(codex_home):
         codex_patterns.append((os.path.join(ducx_home, "sessions", "**", "*.jsonl"), "ducxMax"))
 
-    codex_by_id: Dict[str, Tuple[int, Dict[str, Any]]] = {}
     for pat, tag in codex_patterns:
         for fp in sorted(glob.glob(pat, recursive=True)):
             try:
@@ -429,11 +435,7 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
                 "updatedAtEpoch": last_ep,
                 "hourlyBuckets": buckets,
             }
-            prev = codex_by_id.get(sid)
-            if prev is None or len(evs) > prev[0]:
-                codex_by_id[sid] = (len(evs), rec)
-
-    sessions_out.extend(v[1] for v in codex_by_id.values())
+            keep_session(rec, len(evs), mtime)
 
     # 3. Scan Antigravity transcripts
     for home, tag in agy_homes:
@@ -484,7 +486,7 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
             eff_tag = "agy-cli" if ("CLI" in str(am.get("src", "")) or tag == "agy-cli") else "agy-desktop"
             proj, ppath = normalize_project(am.get("ws", ""))
             title = redact_title(am.get("title") or snippet or "Antigravity 会话")
-            sessions_out.append({
+            keep_session({
                 "provider": "antigravity",
                 "sourceTag": eff_tag,
                 "sessionId": sid,
@@ -497,7 +499,7 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
                 "contextWindow": 1_000_000,
                 "updatedAtEpoch": last_ep,
                 "hourlyBuckets": _rollup_hourly(list(steps.values())),
-            })
+            }, len(steps), mtime)
 
     sys_name = platform.system()
     plat = "macOS" if sys_name == "Darwin" else (sys_name or "Linux")
@@ -511,7 +513,7 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
         "rateLimit": latest_rl,
         "agyRateLimit": agy_gem_rl,
         "agyPartnerRateLimit": agy_3p_rl,
-        "sessions": sessions_out,
+        "sessions": [by_session[key][2] for key in sorted(by_session)],
     }
 
 
@@ -570,6 +572,25 @@ def discover_existing_gist(headers: Dict[str, str]) -> str:
     return best_id
 
 
+def _needs_upload(local: Dict[str, Any], remote_file: Dict[str, Any]) -> bool:
+    if remote_file.get("truncated"):
+        return True
+    try:
+        remote = json.loads(remote_file["content"])
+        age = local["exportedAtEpoch"] - remote["exportedAtEpoch"]
+        if not 0 <= age < 3600:
+            return True
+
+        def comparable(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+            fields = {k: v for k, v in snapshot.items() if k != "exportedAtEpoch" and v is not None}
+            fields["sessions"] = sorted(snapshot["sessions"], key=lambda s: (s["provider"], s["sessionId"]))
+            return fields
+
+        return comparable(local) != comparable(remote)
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
 def sync_to_gist(token: str, gist_id: str, snapshot: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
     fname = f"{FILE_PREFIX}{snapshot['deviceId']}.json"
     content = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
@@ -601,29 +622,38 @@ def sync_to_gist(token: str, gist_id: str, snapshot: Dict[str, Any]) -> Tuple[st
         url = f"https://api.github.com/gists/{clean_id}"
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as response:
             meta = json.load(response)
-        if meta.get("public") is not False or "Private App Release Channel" in (meta.get("description") or ""):
+        files = meta.get("files") or {}
+        if (meta.get("public") is not False or "Private App Release Channel" in (meta.get("description") or "")
+                or "00-RELEASE.md" in files):
             raise ValueError("无法确认这是私密同步账本，已停止上传")
-        method = "PATCH"
+        method = "PATCH" if _needs_upload(snapshot, files.get(fname) or {}) else "GET"
         payload = {"files": {fname: {"content": content}}}
 
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        resp_obj = json.loads(resp.read().decode("utf-8"))
+    if method == "GET":
+        resp_obj = meta
+    else:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            resp_obj = json.loads(resp.read().decode("utf-8"))
 
     final_id = resp_obj["id"]
     peers = []
     for k, meta in (resp_obj.get("files") or {}).items():
         if k.startswith(FILE_PREFIX) and k.endswith(".json") and k != fname:
             raw_c = meta.get("content")
-            if (meta.get("truncated") or not raw_c) and meta.get("raw_url"):
-                r2 = urllib.request.Request(meta["raw_url"], headers={"User-Agent": headers["User-Agent"]}, method="GET")
+            if meta.get("truncated") or not raw_c:
+                raw_url = meta.get("raw_url") or ""
+                parsed = urllib.parse.urlsplit(raw_url)
+                if parsed.scheme != "https" or parsed.hostname != "gist.githubusercontent.com":
+                    raise ValueError("其他设备的快照缺失或下载地址无效")
+                r2 = urllib.request.Request(raw_url, headers={"User-Agent": headers["User-Agent"]}, method="GET")
                 with urllib.request.urlopen(r2, timeout=20) as resp2:
                     raw_c = resp2.read().decode("utf-8")
-            if raw_c:
-                try:
-                    peers.append(json.loads(raw_c))
-                except Exception:
-                    pass
+            peer = json.loads(raw_c)
+            if not isinstance(peer, dict) or not peer.get("deviceId"):
+                raise ValueError("其他设备的快照格式无效")
+            if peer["deviceId"] != snapshot["deviceId"]:
+                peers.append(peer)
     return (final_id, peers)
 
 

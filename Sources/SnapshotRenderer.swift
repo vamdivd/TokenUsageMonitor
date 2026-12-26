@@ -21,6 +21,13 @@ enum SnapshotRenderer {
 
         let win = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: size.width, height: size.height),
                            styleMask: [.borderless], backing: .buffered, defer: false)
+        // Detach each hosting view before mutating the shared store for the next
+        // scene. An ordered-out window can still receive SwiftUI table updates.
+        win.isReleasedWhenClosed = false
+        defer {
+            win.contentView = nil
+            win.close()
+        }
         win.appearance = appearance
         win.contentView = host
         win.orderFrontRegardless()
@@ -30,7 +37,6 @@ enum SnapshotRenderer {
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
         host.cacheDisplay(in: host.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
-        win.orderOut(nil)
         print("wrote \(path) \(Int(size.width))x\(Int(size.height))")
     }
 
@@ -161,12 +167,12 @@ enum SnapshotRenderer {
         // Preview in-app one-click self-update banner in menu bar popover
         multiStore.availableUpdate = ReleaseManifest(
             schemaVersion: 1,
-            version: "1.5.0",
-            build: 6,
-            releaseGistId: "preview",
-            sha256: "preview",
+            version: AppUpdater.currentVersion,
+            build: AppUpdater.currentBuild + 1,
+            releaseGistId: "abc",
+            sha256: String(repeating: "a", count: 64),
             zipSizeBytes: 3_180_000,
-            chunkCount: 4,
+            chunkCount: 5,
             publishedAtEpoch: nowEp,
             publishedBy: "MacBook Pro",
             notes: "新增更新提示条 · 点右侧按钮自动校验 SHA-256 并热替换重启"

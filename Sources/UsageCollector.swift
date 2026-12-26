@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import SQLite3
@@ -105,12 +106,6 @@ extension ModelRate {
 // MARK: - Core Collector Engine
 
 final class UsageCollectorEngine: @unchecked Sendable {
-    private struct FileCacheRecord: Codable {
-        let mtimeInterval: TimeInterval
-        let fileSize: UInt64
-        let parsed: ParsedSessionFile
-    }
-
     private struct CodexThreadMeta {
         let title: String
         let cwd: String
@@ -126,7 +121,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
         let nestingDepth: Int
     }
 
-    private static let cacheVersion = 7
+    private var diskCache: SessionCache?
+    private var retryCacheWrite = false
     private var fileCache: [String: FileCacheRecord] = [:]
     private let pricing = PricingResolver()
     private let isoFormatterFractional: ISO8601DateFormatter = {
@@ -153,11 +149,6 @@ final class UsageCollectorEngine: @unchecked Sendable {
         let resetsAt: Date
     }
 
-    private static var diskCacheURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("TokenUsageMonitor/parse-cache-v\(cacheVersion).json")
-    }
-
     private static var agyQuotaHistoryURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return base.appendingPathComponent("TokenUsageMonitor/agy-quota-history-v2.json")
@@ -171,22 +162,6 @@ final class UsageCollectorEngine: @unchecked Sendable {
     }
 
     private var hasLoadedCache = false
-
-    private func loadDiskCache() {
-        guard let data = try? Data(contentsOf: Self.diskCacheURL),
-              let decoded = try? JSONDecoder().decode([String: FileCacheRecord].self, from: data) else {
-            return
-        }
-        fileCache = decoded
-    }
-
-    private func saveDiskCache() {
-        let url = Self.diskCacheURL
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(fileCache) {
-            try? data.write(to: url, options: .atomic)
-        }
-    }
 
     func parseISODate(_ raw: Any?, fallback: Date) -> Date {
         if let num = raw as? NSNumber {
@@ -349,15 +324,12 @@ final class UsageCollectorEngine: @unchecked Sendable {
     }
 
     /// Fast byte-level newline scanner avoiding expensive Unicode grapheme segmentation on multi-MB JSONL lines.
-    private static func scanJSONLLines(atPath path: String, handler: (Data) -> Void) {
-        guard let fileData = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe]) else {
-            return
-        }
+    private static func scanJSONLLines(_ fileData: Data, from offset: Int = 0, handler: (Data) -> Void) {
         fileData.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             let count = rawBuf.count
-            var lineStart = 0
-            var i = 0
+            var lineStart = offset
+            var i = offset
             while i < count {
                 if base[i] == 0x0A { // '\n'
                     var len = i - lineStart
@@ -381,22 +353,40 @@ final class UsageCollectorEngine: @unchecked Sendable {
         }
     }
 
-    private func parseCodexFile(path: String, sourceTag: String, mtime: Date) -> ParsedSessionFile {
+    private func parseCodexFile(path: String, sourceTag: String, mtime: Date, data: Data,
+                                previous: FileCacheRecord?) -> (ParsedSessionFile, CodexCheckpoint?, Bool) {
+        // Check the complete cached prefix. Same-inode rewrites or rotations must
+        // never splice old counts into a different log with a similar tail.
+        var digest = SHA256()
+        let prefixSize = previous.map { $0.fileSize < UInt64(data.count) && $0.checkpoint != nil ? Int($0.fileSize) : 0 } ?? 0
+        var offset = 0
+        if prefixSize > 0, let checkpoint = previous?.checkpoint {
+            digest.update(data: data.prefix(prefixSize))
+            if Data(digest.finalize()) == checkpoint.prefixDigest {
+                offset = prefixSize
+            }
+        }
+        digest.update(data: data.dropFirst(prefixSize))
+        let seed = offset > 0 ? previous : nil
+        let parsed = seed?.parsed
         let baseName = (path as NSString).lastPathComponent
-        var sessionId = extractUUID(from: baseName) ?? (baseName as NSString).deletingPathExtension
-        var cwd = ""
-        var gitBranch = ""
-        var currentModel = ""
-        var firstSnippet = ""
-        var contextWindow: Int64 = 0
-        var latestRL: RateLimitSnapshot?
+        var sessionId = parsed?.sessionId ?? extractUUID(from: baseName) ?? (baseName as NSString).deletingPathExtension
+        var cwd = parsed?.cwd ?? ""
+        var gitBranch = parsed?.gitBranch ?? ""
+        var currentModel = parsed?.defaultModel ?? ""
+        var firstSnippet = parsed?.firstUserSnippet ?? ""
+        var contextWindow: Int64 = parsed?.contextWindow ?? 0
+        var latestRL = parsed?.rateLimit
+        let usageRecords = seed?.checkpoint?.hasUsageRecords == true
+        var turEvents: [UsageEvent] = usageRecords ? (parsed?.events ?? []) : []
+        var tcEvents: [UsageEvent] = usageRecords ? [] : (parsed?.events ?? [])
+        var quotaSamples = parsed?.quotaSamples ?? []
+        var prevTcTotal: Int64 = seed?.checkpoint?.previousTotal ?? 0
+        // A partial last line may change after the writer flushes. If the log uses
+        // mtime instead of timestamps its earlier events also need re-dating.
+        var canResume = data.last == 0x0A
 
-        var turEvents: [UsageEvent] = []
-        var tcEvents: [UsageEvent] = []
-        var quotaSamples: [QuotaSamplePoint] = []
-        var prevTcTotal: Int64 = 0
-
-        Self.scanJSONLLines(atPath: path) { lineData in
+        Self.scanJSONLLines(data, from: offset) { lineData in
             let needPrompt = firstSnippet.isEmpty
                 && (lineData.range(of: Self.needleResponseItem) != nil || lineData.range(of: Self.needleUserMessage) != nil)
             if !needPrompt
@@ -410,8 +400,13 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 return
             }
             let otype = obj["type"] as? String ?? ""
-            let evDate = self.parseISODate(obj["timestamp"], fallback: mtime)
+            let timestamp = self.parseISODate(obj["timestamp"], fallback: .distantPast)
+            let evDate = timestamp == .distantPast ? mtime : timestamp
             let payload = obj["payload"] as? [String: Any]
+            if timestamp == .distantPast &&
+                (otype == "token_usage_record" || (payload?["type"] as? String) == "token_count") {
+                canResume = false
+            }
 
             if firstSnippet.isEmpty {
                 if otype == "event_msg", let p = payload, (p["type"] as? String) == "user_message",
@@ -461,8 +456,6 @@ final class UsageCollectorEngine: @unchecked Sendable {
                     ))
                 }
             } else if otype == "event_msg", let p = payload, (p["type"] as? String) == "token_count" {
-                var stepDeltaTok: Int64 = 0
-                var stepFactors: [Double] = [0, 0, 0, 0]
                 let activeModel = currentModel.isEmpty ? "codex-unknown" : currentModel
 
                 if let info = p["info"] as? [String: Any] {
@@ -481,8 +474,6 @@ final class UsageCollectorEngine: @unchecked Sendable {
                             let uncachedIn = max(0, rawIn - cRead - cWrite)
                             let totalIn = uncachedIn + cRead + cWrite
                             if totalIn + rawOut > 0 {
-                                stepDeltaTok = totalIn + rawOut
-                                stepFactors = [Double(uncachedIn), Double(cRead), Double(cWrite), Double(rawOut)]
                                 tcEvents.append(UsageEvent(
                                     timestamp: evDate,
                                     model: activeModel,
@@ -504,7 +495,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
                     let planType = (rl["plan_type"] as? String) ?? "unknown"
                     let prim = Self.parseRLWindow(rl["primary"] as? [String: Any])
                     let sec = Self.parseRLWindow(rl["secondary"] as? [String: Any])
-                    if prim != nil || sec != nil {
+                    if (prim != nil || sec != nil) && (latestRL == nil || evDate >= latestRL!.observedAt) {
                         latestRL = RateLimitSnapshot(
                             observedAt: evDate,
                             planType: planType,
@@ -521,17 +512,17 @@ final class UsageCollectorEngine: @unchecked Sendable {
                             planType: planType,
                             usedPercent: pw.usedPercent,
                             windowMinutes: pw.windowMinutes,
-                            resetsAt: resetDate,
-                            deltaTokens: stepDeltaTok,
-                            deltaCostFactors: stepFactors,
-                            model: activeModel
+                            resetsAt: resetDate
                         ))
                     }
                 }
             }
         }
 
-        return ParsedSessionFile(
+        let checkpoint = canResume ? CodexCheckpoint(prefixDigest: Data(digest.finalize()),
+                                                     previousTotal: prevTcTotal,
+                                                     hasUsageRecords: !turEvents.isEmpty) : nil
+        let file = ParsedSessionFile(
             provider: "codex",
             sourceTag: sourceTag,
             sessionId: sessionId,
@@ -546,6 +537,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
             quotaSamples: quotaSamples,
             events: turEvents.isEmpty ? tcEvents : turEvents
         )
+        return (file, checkpoint, offset > 0)
     }
 
     private static func parseRLWindow(_ d: [String: Any]?) -> RateLimitWindowInfo? {
@@ -559,7 +551,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         return RateLimitWindowInfo(usedPercent: pct, windowMinutes: wMin, resetsAt: resetDate)
     }
 
-    private func parseAgyFile(path: String, sourceTag: String, mtime: Date) -> ParsedSessionFile {
+    private func parseAgyFile(path: String, sourceTag: String, mtime: Date, data: Data) -> ParsedSessionFile {
         // .../<agyHome>/brain/<conv-id>/.system_generated/logs/transcript.jsonl
         let convDir = (((path as NSString).deletingLastPathComponent as NSString)
             .deletingLastPathComponent as NSString)
@@ -571,7 +563,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         var stepMap: [Int: UsageEvent] = [:]
         var fallbackSeq = 1_000_000
 
-        Self.scanJSONLLines(atPath: path) { lineData in
+        Self.scanJSONLLines(data) { lineData in
             let hasInputTok = lineData.range(of: Self.needleInputTokens) != nil
             let needSnippet = firstSnippet.isEmpty && lineData.range(of: Self.needleUserInput) != nil
             if !hasInputTok && !needSnippet { return }
@@ -731,11 +723,11 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
     func scan(forceReloadAll: Bool = false) -> ScanResult {
         let t0 = CFAbsoluteTimeGetCurrent()
+        if diskCache == nil { diskCache = SessionCache() }
         if !hasLoadedCache {
-            if !forceReloadAll { loadDiskCache() }
+            if !forceReloadAll { fileCache = diskCache?.load() ?? [:] }
             hasLoadedCache = true
         }
-        if forceReloadAll { fileCache.removeAll() }
         pricing.reload()
 
         let fm = FileManager.default
@@ -749,6 +741,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
             let isCodex: Bool
             let mtime: Date
             let size: UInt64
+            let number: UInt64?
         }
 
         var candidates: [Candidate] = []
@@ -763,7 +756,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 guard let attrs = try? fm.attributesOfItem(atPath: fp),
                       let mtime = attrs[.modificationDate] as? Date,
                       let size = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
-                candidates.append(Candidate(path: fp, tag: tag, isCodex: true, mtime: mtime, size: size))
+                candidates.append(Candidate(path: fp, tag: tag, isCodex: true, mtime: mtime, size: size,
+                                            number: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value))
             }
         }
         let agyHomes: [(path: String, tag: String)] = [
@@ -775,54 +769,74 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 guard let attrs = try? fm.attributesOfItem(atPath: fp),
                       let mtime = attrs[.modificationDate] as? Date,
                       let size = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
-                candidates.append(Candidate(path: fp, tag: tag, isCodex: false, mtime: mtime, size: size))
+                candidates.append(Candidate(path: fp, tag: tag, isCodex: false, mtime: mtime, size: size,
+                                            number: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value))
             }
         }
 
-        // Parse only changed files, in parallel
-        var results = [ParsedSessionFile?](repeating: nil, count: candidates.count)
-        var stale: [Int] = []
-        for (i, c) in candidates.enumerated() {
-            if let hit = fileCache[c.path], hit.mtimeInterval == c.mtime.timeIntervalSince1970, hit.fileSize == c.size {
-                results[i] = hit.parsed
-            } else {
-                stale.append(i)
-            }
-        }
-        if !stale.isEmpty {
-            let lock = NSLock()
-            DispatchQueue.concurrentPerform(iterations: stale.count) { k in
-                let c = candidates[stale[k]]
-                let parsed = c.isCodex
-                    ? self.parseCodexFile(path: c.path, sourceTag: c.tag, mtime: c.mtime)
-                    : self.parseAgyFile(path: c.path, sourceTag: c.tag, mtime: c.mtime)
-                lock.lock()
-                results[stale[k]] = parsed
-                lock.unlock()
-            }
-        }
-
+        var stats = ScanStatistics()
         var nextCache: [String: FileCacheRecord] = [:]
+        var stale: [Candidate] = []
+        for c in candidates {
+            if !forceReloadAll, let hit = fileCache[c.path], hit.fileNumber == c.number,
+               hit.mtimeInterval == c.mtime.timeIntervalSince1970, hit.fileSize == c.size {
+                nextCache[c.path] = hit
+                stats.cached += 1
+            } else {
+                stale.append(c)
+            }
+        }
+        var dirty: [String: FileCacheRecord] = [:]
+        let lock = NSLock()
+        let previous = fileCache
+        DispatchQueue.concurrentPerform(iterations: stale.count) { k in
+            let c = stale[k]
+            let old = previous[c.path]
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: c.path), options: .mappedIfSafe),
+                  UInt64(data.count) == c.size else {
+                // Keep the old metadata too, so a transient read error is retried.
+                lock.lock()
+                nextCache[c.path] = old
+                stats.unreadable += 1
+                lock.unlock()
+                return
+            }
+            let parsed: ParsedSessionFile
+            var checkpoint: CodexCheckpoint?
+            var resumed = false
+            if c.isCodex {
+                (parsed, checkpoint, resumed) = self.parseCodexFile(
+                    path: c.path, sourceTag: c.tag, mtime: c.mtime, data: data,
+                    previous: !forceReloadAll && old?.fileNumber == c.number ? old : nil)
+            } else {
+                parsed = self.parseAgyFile(path: c.path, sourceTag: c.tag, mtime: c.mtime, data: data)
+            }
+            let record = FileCacheRecord(mtimeInterval: c.mtime.timeIntervalSince1970, fileSize: c.size,
+                                         fileNumber: c.number, parsed: parsed, checkpoint: checkpoint)
+            lock.lock()
+            nextCache[c.path] = record
+            dirty[c.path] = record
+            if resumed { stats.resumed += 1 } else { stats.parsed += 1 }
+            lock.unlock()
+        }
+
         var codexByUid: [String: ParsedSessionFile] = [:]
         var agyByUid: [String: ParsedSessionFile] = [:]
-        for (i, c) in candidates.enumerated() {
-            guard let parsed = results[i] else { continue }
-            nextCache[c.path] = FileCacheRecord(mtimeInterval: c.mtime.timeIntervalSince1970, fileSize: c.size, parsed: parsed)
-            if c.isCodex {
-                if let prev = codexByUid[parsed.sessionId] {
-                    if parsed.events.count > prev.events.count || (parsed.events.count == prev.events.count && parsed.fileMtime > prev.fileMtime) {
-                        codexByUid[parsed.sessionId] = parsed
-                    }
-                } else {
-                    codexByUid[parsed.sessionId] = parsed
-                }
-            } else {
-                agyByUid[parsed.sessionId] = parsed
-            }
+        for c in candidates {
+            guard let parsed = nextCache[c.path]?.parsed else { continue }
+            let prior = c.isCodex ? codexByUid[parsed.sessionId] : agyByUid[parsed.sessionId]
+            if let prior, prior.events.count > parsed.events.count ||
+                (prior.events.count == parsed.events.count && prior.fileMtime >= parsed.fileMtime) { continue }
+            if c.isCodex { codexByUid[parsed.sessionId] = parsed }
+            else { agyByUid[parsed.sessionId] = parsed }
         }
-        let changed = forceReloadAll || !stale.isEmpty || nextCache.count != fileCache.count
+        let removed = Set(fileCache.keys).subtracting(nextCache.keys)
+        let replace = forceReloadAll || retryCacheWrite
+        if replace || !dirty.isEmpty || !removed.isEmpty {
+            retryCacheWrite = diskCache?.save(replace ? nextCache : dirty, removing: removed, replaceAll: replace) != true
+        }
+        stats.diskWriteFailed = retryCacheWrite
         fileCache = nextCache
-        if changed { saveDiskCache() }
 
         let codexMeta = loadCodexSQLiteMeta(homes: [codexHome, ducxHome])
         let agyMeta = loadAgySQLiteMeta(homes: agyHomes)
@@ -900,7 +914,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 return QuotaReading(pool: p.bucketId.hasPrefix("3p-") ? .partner : .gemini,
                                     period: period, plan: p.planType, timestamp: p.timestamp,
                                     reset: p.resetsAt, percent: p.usedPercent)
-            }
+            },
+            statistics: stats
         )
     }
 
@@ -1430,7 +1445,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
         )
     }
 
-    private func computeQuotaEstimate(codexFiles: [ParsedSessionFile], latestRL: RateLimitSnapshot?) -> QuotaTokenEstimate? {
+    private func computeQuotaEstimate(codexFiles: [ParsedSessionFile], latestRL: RateLimitSnapshot?,
+                                      mergedSessions: [EnrichedSession]? = nil) -> QuotaTokenEstimate? {
         guard let rl = latestRL, let pw = rl.primary else { return nil }
         let now = Date()
         let totalPct = pw.effectiveUsedPercent(now: now)
@@ -1444,109 +1460,89 @@ final class UsageCollectorEngine: @unchecked Sendable {
             )
         }
 
-        let allSamples = codexFiles.flatMap(\.quotaSamples)
-            .filter { $0.windowMinutes == pw.windowMinutes }
-            .sorted { $0.timestamp < $1.timestamp }
-        if allSamples.isEmpty { return nil }
-
-        func sampleCost(_ s: QuotaSamplePoint) -> Double {
-            guard s.deltaCostFactors.count == 4 else { return 0 }
-            return pricing.estimate(
-                model: s.model,
-                uncachedIn: Int64(s.deltaCostFactors[0]),
-                cacheRead: Int64(s.deltaCostFactors[1]),
-                cacheWrite: Int64(s.deltaCostFactors[2]),
-                output: Int64(s.deltaCostFactors[3])
-            ).cost
+        // The readings and usage events are separate streams. A turn can have
+        // just an explicit usage record, and a quota poll can have no usage at all.
+        let duration = Double(pw.windowMinutes) * 60
+        guard duration > 0 else { return nil }
+        let samples = codexFiles.flatMap(\.quotaSamples).filter {
+            $0.windowMinutes == pw.windowMinutes && $0.planType.lowercased() == rl.planType.lowercased() &&
+                $0.timestamp <= now && $0.timestamp < $0.resetsAt &&
+                $0.resetsAt.timeIntervalSince($0.timestamp) <= duration + 60
+        }.sorted { $0.resetsAt < $1.resetsAt }
+        var groups: [[QuotaSamplePoint]] = []
+        for point in samples {
+            if let first = groups.last?.first, point.resetsAt.timeIntervalSince(first.resetsAt) <= 60 {
+                groups[groups.count - 1].append(point)
+            } else {
+                groups.append([point])
+            }
         }
-
-        // Group samples into reset cycles (bucketed within 10-minute tolerance)
-        var byCycle: [Int: [QuotaSamplePoint]] = [:]
-        for s in allSamples {
-            let bucket = Int((s.resetsAt.timeIntervalSince1970 / 600.0).rounded())
-            byCycle[bucket, default: []].append(s)
+        var local: [UsageEvent] = []
+        var remote: [UsageEvent] = []
+        if let mergedSessions {
+            for session in mergedSessions where session.parsed.provider == "codex" {
+                if session.isLocalDevice { local.append(contentsOf: session.parsed.events) }
+                else { remote.append(contentsOf: session.parsed.events) }
+            }
+        } else {
+            local = codexFiles.flatMap(\.events)
         }
+        local.removeAll { $0.timestamp > now }
+        local.sort { $0.timestamp < $1.timestamp }
+        remote.sort { $0.timestamp < $1.timestamp }
 
-        let activeBucket = Int((activeReset.timeIntervalSince1970 / 600.0).rounded())
-        let activeSamples = allSamples.filter { abs($0.resetsAt.timeIntervalSince(activeReset)) <= 900 }
-        let localTok = activeSamples.reduce(Int64(0)) { $0 + $1.deltaTokens }
-        let localCost = activeSamples.reduce(0.0) { $0 + sampleCost($1) }
+        func cost(_ e: UsageEvent) -> Double {
+            pricing.estimate(model: e.model, uncachedIn: e.uncachedInput, cacheRead: e.cacheRead,
+                             cacheWrite: e.cacheWrite, output: e.output).cost
+        }
+        let activeGroup = groups.last { abs($0[0].resetsAt.timeIntervalSince(activeReset)) <= 60 }
+        let reset = min(activeReset, activeGroup?.first?.resetsAt ?? activeReset)
+        let cycleStart = min(reset.addingTimeInterval(-duration), activeGroup?.map(\.timestamp).min() ?? reset)
+        let usage = local[...].between(cycleStart, reset)
+        let synced = remote[...].between(cycleStart, reset)
+        let localTok = usage.reduce(Int64(0)) { $0 + $1.totalTokens }
+        let localCost = usage.reduce(0.0) { $0 + cost($1) }
+        let peerTok = synced.reduce(Int64(0)) { $0 + $1.totalTokens }
+        let peerCost = synced.reduce(0.0) { $0 + cost($1) }
 
-        func calibrate(_ samples: [QuotaSamplePoint]) -> (tokPerPct: Double, costPerPct: Double, span: Double)? {
-            struct Burst { var startPct: Double; var endPct: Double; var tok: Int64; var cost: Double }
-            var bursts: [Burst] = []
-            var cur: Burst?
-            var prevTs: Date?
-            for s in samples {
-                let c = sampleCost(s)
-                if let p = prevTs, s.timestamp.timeIntervalSince(p) > 1200 {
-                    if let b = cur { bursts.append(b) }
-                    cur = Burst(startPct: s.usedPercent, endPct: s.usedPercent, tok: s.deltaTokens, cost: c)
-                } else {
-                    if cur == nil {
-                        cur = Burst(startPct: s.usedPercent, endPct: s.usedPercent, tok: s.deltaTokens, cost: c)
-                    } else {
-                        cur!.endPct = s.usedPercent
-                        cur!.tok += s.deltaTokens
-                        cur!.cost += c
-                    }
+        func calibrate(_ group: [QuotaSamplePoint]) -> (tokPerPct: Double, costPerPct: Double)? {
+            let readings = group.sorted { $0.timestamp < $1.timestamp }.map { ($0.timestamp, $0.usedPercent) }
+            var span = 0.0, costUSD = 0.0
+            var tokens: Int64 = 0
+            QuotaHistory.measureBursts(readings, events: local[...], peers: remote[...]) { delta, measured in
+                span += delta
+                for e in measured {
+                    tokens += e.totalTokens
+                    costUSD += cost(e)
                 }
-                prevTs = s.timestamp
             }
-            if let b = cur { bursts.append(b) }
-
-            var good = bursts.filter { ($0.endPct - $0.startPct) >= 2.0 }
-            let span2 = good.reduce(0.0) { $0 + ($1.endPct - $1.startPct) }
-            if span2 < 3.0 {
-                good = bursts.filter { ($0.endPct - $0.startPct) >= 1.0 }
-            }
-            let dp = good.reduce(0.0) { $0 + ($1.endPct - $1.startPct) }
-            let tc = good.reduce(Int64(0)) { $0 + $1.tok }
-            let cc = good.reduce(0.0) { $0 + $1.cost }
-            guard dp >= 1.0, cc > 0, tc > 0 else { return nil }
-            return (Double(tc) / dp, cc / dp, dp)
+            guard span >= 5, tokens > 0, costUSD > 0 else { return nil }
+            return (Double(tokens) / span, costUSD / span)
         }
 
-        var chosen = calibrate(activeSamples)
-        var sameCycle = true
-        if chosen == nil || chosen!.span < 2.0 {
-            // Fallback to most recent historical cycle with the same plan_type
-            for key in byCycle.keys.sorted(by: >) where key != activeBucket {
-                guard let hist = byCycle[key], hist.last?.planType == rl.planType else { continue }
-                if let c = calibrate(hist), c.span >= 3.0 {
-                    if chosen == nil {
-                        chosen = c
-                        sameCycle = false
-                    }
+        var chosen = activeGroup.flatMap(calibrate)
+        let sameCycle = chosen != nil
+        if chosen == nil {
+            for group in groups.reversed() where group[0].resetsAt < reset.addingTimeInterval(-60) {
+                if let prior = calibrate(group) {
+                    chosen = prior
                     break
                 }
             }
         }
 
         guard let slope = chosen else {
-            return QuotaTokenEstimate(
-                totalUsedPercent: totalPct,
-                localUsedPercent: totalPct,
-                syncedPeersUsedPercent: 0,
-                otherUsedPercent: 0,
-                localExactTokens: localTok,
-                localExactCostUSD: localCost,
-                syncedPeersExactTokens: 0,
-                otherEstimatedTokens: nil,
-                otherEstimatedCostUSD: nil,
-                remainingEstimatedTokens: nil,
-                tokensPerPercent: nil,
-                costPerPercentUSD: nil,
-                isSameCycleCalibrated: false
-            )
+            return QuotaTokenEstimate.observedOnly(percent: totalPct, localTokens: localTok,
+                                                   localCost: localCost, peerTokens: peerTok)
         }
 
         let estLocalPct = min(totalPct, max(0, localCost / slope.costPerPct))
-        let estOtherPct = max(0, totalPct - estLocalPct)
+        let estPeerPct = min(max(0, totalPct - estLocalPct), peerCost / slope.costPerPct)
+        let estOtherPct = max(0, totalPct - estLocalPct - estPeerPct)
         let otherTok = Int64((estOtherPct * slope.tokPerPct).rounded())
         let otherCost = estOtherPct * slope.costPerPct
         let remTok = Int64((max(0, 100.0 - totalPct) * slope.tokPerPct).rounded())
-        let recentCodexEvents = codexFiles.flatMap(\.events).sorted { $0.timestamp < $1.timestamp }.suffix(80)
+        let recentCodexEvents = local.suffix(80)
         let rcTok = recentCodexEvents.reduce(Int64(0)) { $0 + $1.totalTokens }
         let rcCalls = recentCodexEvents.reduce(0) { $0 + max(1, $1.callCount) }
         let avgCodexTok = rcCalls >= 5
@@ -1557,11 +1553,11 @@ final class UsageCollectorEngine: @unchecked Sendable {
         return QuotaTokenEstimate(
             totalUsedPercent: totalPct,
             localUsedPercent: estLocalPct,
-            syncedPeersUsedPercent: 0,
+            syncedPeersUsedPercent: estPeerPct,
             otherUsedPercent: estOtherPct,
             localExactTokens: localTok,
             localExactCostUSD: localCost,
-            syncedPeersExactTokens: 0,
+            syncedPeersExactTokens: peerTok,
             otherEstimatedTokens: otherTok,
             otherEstimatedCostUSD: otherCost,
             remainingEstimatedTokens: remTok,
@@ -1687,7 +1683,11 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 if let existing = byKey[key] {
                     let existingCalls = existing.parsed.events.reduce(0) { $0 + max(1, $1.callCount) }
                     let peerCalls = ps.parsed.events.reduce(0) { $0 + max(1, $1.callCount) }
-                    if peerCalls > existingCalls {
+                    // Preserve precise local timestamps on ties. For two hourly
+                    // summaries choose deterministically, independent of Gist order.
+                    let preferPeer = !existing.isLocalDevice &&
+                        (ps.parsed.fileMtime, ps.deviceId) > (existing.parsed.fileMtime, existing.deviceId)
+                    if peerCalls > existingCalls || (peerCalls == existingCalls && preferPeer) {
                         byKey[key] = ps
                     }
                 } else {
@@ -1698,46 +1698,53 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
         let mergedSessions = Array(byKey.values)
 
-        enum PoolFilter { case codexAll, agyGemini, agyPartner }
+        enum PoolFilter { case agyGemini, agyPartner }
 
         func reconcileWithPeers(
             baseQE: QuotaTokenEstimate?,
             window pw: RateLimitWindowInfo?,
             pool: PoolFilter
         ) -> QuotaTokenEstimate? {
-            guard let baseQE, let pw,
-                  let activeReset = pw.resetsAt, activeReset > Date() else {
+            guard !peerMetas.isEmpty, let pw,
+                  let activeReset = pw.resetsAt, activeReset > nowSync else {
                 return baseQE
             }
             let totalPct = pw.effectiveUsedPercent()
-            let winSec = TimeInterval(max(60, pw.windowMinutes) * 60)
+            let winSec = Double(max(60, pw.windowMinutes)) * 60
             let cycleStart = activeReset.addingTimeInterval(-winSec)
-            let targetProvider = pool == .codexAll ? "codex" : "antigravity"
 
-            var peerCycleTok: Int64 = 0
-            var peerCycleCost = 0.0
-            for s in mergedSessions where !s.isLocalDevice && s.parsed.provider == targetProvider {
-                for ev in s.parsed.events where ev.timestamp >= cycleStart && ev.timestamp <= activeReset {
+            var localCycleTok: Int64 = 0, peerCycleTok: Int64 = 0
+            var localCycleCost = 0.0, peerCycleCost = 0.0
+            for s in mergedSessions where s.parsed.provider == "antigravity" {
+                for ev in s.parsed.events where ev.timestamp >= cycleStart && ev.timestamp < activeReset {
                     switch pool {
-                    case .codexAll: break
                     case .agyGemini: if Self.isAgyPartnerModel(ev.model) { continue }
                     case .agyPartner: if !Self.isAgyPartnerModel(ev.model) { continue }
                     }
-                    peerCycleTok += ev.totalTokens
-                    peerCycleCost += pricing.estimate(
+                    let cost = pricing.estimate(
                         model: ev.model,
                         uncachedIn: ev.uncachedInput,
                         cacheRead: ev.cacheRead,
                         cacheWrite: ev.cacheWrite,
                         output: ev.output
                     ).cost
+                    if s.isLocalDevice {
+                        guard ev.timestamp <= nowSync else { continue }
+                        localCycleTok += ev.totalTokens
+                        localCycleCost += cost
+                    } else {
+                        peerCycleTok += ev.totalTokens
+                        peerCycleCost += cost
+                    }
                 }
             }
 
-            guard let cpp = baseQE.costPerPercentUSD, let tpp = baseQE.tokensPerPercent, cpp > 0, tpp > 0 else {
-                return baseQE
+            guard let baseQE, let cpp = baseQE.costPerPercentUSD,
+                  let tpp = baseQE.tokensPerPercent, cpp > 0, tpp > 0 else {
+                return QuotaTokenEstimate.observedOnly(percent: totalPct, localTokens: localCycleTok,
+                                                       localCost: localCycleCost, peerTokens: peerCycleTok)
             }
-            let locPct = min(totalPct, baseQE.localUsedPercent)
+            let locPct = min(totalPct, max(0, localCycleCost / cpp))
             let peerPct = min(max(0, totalPct - locPct), peerCycleCost / cpp)
             let remOtherPct = max(0, totalPct - locPct - peerPct)
             let remOtherTok = Int64((remOtherPct * Double(tpp)).rounded())
@@ -1751,8 +1758,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 localUsedPercent: locPct,
                 syncedPeersUsedPercent: peerPct,
                 otherUsedPercent: remOtherPct,
-                localExactTokens: baseQE.localExactTokens,
-                localExactCostUSD: baseQE.localExactCostUSD,
+                localExactTokens: localCycleTok,
+                localExactCostUSD: localCycleCost,
                 syncedPeersExactTokens: peerCycleTok,
                 otherEstimatedTokens: remOtherTok,
                 otherEstimatedCostUSD: remOtherPct * cpp,
@@ -1764,7 +1771,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
             )
         }
 
-        let updatedQE = reconcileWithPeers(baseQE: localScan.quotaEstimate, window: mergedRL?.primary, pool: .codexAll)
+        let updatedQE = peerMetas.isEmpty ? localScan.quotaEstimate : computeQuotaEstimate(
+            codexFiles: localScan.sessions.filter { $0.parsed.provider == "codex" }.map(\.parsed),
+            latestRL: mergedRL, mergedSessions: mergedSessions)
         let updatedAgyQE = reconcileWithPeers(baseQE: localScan.agyQuotaEstimate, window: mergedAgyRL?.primary, pool: .agyGemini)
         let updatedAgyWeeklyQE = reconcileWithPeers(baseQE: localScan.agyWeeklyQuotaEstimate, window: mergedAgyRL?.secondary, pool: .agyGemini)
         let updatedPartnerQE = reconcileWithPeers(baseQE: localScan.agyPartnerQuotaEstimate, window: mergedPartnerRL?.primary, pool: .agyPartner)
@@ -1782,7 +1791,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
             agyPartnerQuotaEstimate: updatedPartnerQE,
             agyPartnerWeeklyEstimate: updatedPartnerWeeklyQE,
             elapsedMs: localScan.elapsedMs,
-            quotaReadings: localScan.quotaReadings + GistSyncService.peerReadings(for: peers.filter { $0.deviceId != localDeviceId })
+            quotaReadings: localScan.quotaReadings + GistSyncService.peerReadings(for: peers.filter { $0.deviceId != localDeviceId }),
+            statistics: localScan.statistics
         )
     }
 

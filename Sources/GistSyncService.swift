@@ -366,7 +366,7 @@ final class GistSyncService: @unchecked Sendable {
                 ]
                 for (minutes, percent, reset) in windows {
                     guard let minutes, let period = QuotaPeriod(rawValue: minutes),
-                          let percent, percent > 0, let reset else { continue }
+                          let percent, (0...100).contains(percent), let reset else { continue }
                     readings.append(QuotaReading(pool: pool, period: period, plan: rate.planType,
                         timestamp: Date(timeIntervalSince1970: rate.observedAtEpoch),
                         reset: Date(timeIntervalSince1970: reset), percent: percent, remote: true))
@@ -610,14 +610,8 @@ final class GistSyncService: @unchecked Sendable {
     }
 
     /// Push local snapshot via atomic per-filename PATCH and pull all peer device snapshots + release manifest from the same Gist.
-    static func syncWithGistAndReadManifest(
-        token: String,
-        gistId: String,
-        localSnapshot: DeviceSyncSnapshot,
-        session: URLSession = .shared
-    ) async throws -> (peers: [DeviceSyncSnapshot], manifest: ReleaseManifest?, directory: DeviceDirectoryConfig?) {
-        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanId = normalizeGistId(gistId)
+    static func privateSyncTarget(token cleanToken: String, gistId cleanId: String,
+                                  session: URLSession = .shared) async throws -> (URL, [String: Any]) {
         guard !cleanToken.isEmpty else { throw GistSyncError.missingToken }
         guard !cleanId.isEmpty else { throw GistSyncError.missingGistId }
 
@@ -629,33 +623,52 @@ final class GistSyncService: @unchecked Sendable {
         guard status == 200 else { throw GistSyncError.invalidResponse(status, extractErrorMessage(meta)) }
         guard let target = try? JSONSerialization.jsonObject(with: meta) as? [String: Any],
               target["public"] as? Bool == false,
+              (target["files"] as? [String: Any])?["00-RELEASE.md"] == nil,
               (target["description"] as? String)?.contains("Private App Release Channel") != true else {
             throw GistSyncError.notPrivate
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let snapJson = String(data: try encoder.encode(localSnapshot), encoding: .utf8) ?? "{}"
+        return (url, target)
+    }
+
+    static func syncWithGistAndReadManifest(
+        token: String,
+        gistId: String,
+        localSnapshot: DeviceSyncSnapshot,
+        session: URLSession = .shared
+    ) async throws -> (peers: [DeviceSyncSnapshot], manifest: ReleaseManifest?, directory: DeviceDirectoryConfig?) {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanId = normalizeGistId(gistId)
+        let (url, target) = try await privateSyncTarget(token: cleanToken, gistId: cleanId, session: session)
         let localFname = gistFilename(for: localSnapshot.deviceId)
-
-        let patchPayload: [String: Any] = [
-            "files": [
-                localFname: ["content": snapJson]
-            ]
-        ]
-        let body = try JSONSerialization.data(withJSONObject: patchPayload)
-        let req = makeRequest(url: url, method: "PATCH", token: cleanToken, body: body)
-        let (data, resp) = try await session.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code) else {
-            throw GistSyncError.invalidResponse(code, extractErrorMessage(data))
-        }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let filesDict = obj["files"] as? [String: [String: Any]] else {
-            throw GistSyncError.malformedPayload
-        }
-
         let decoder = JSONDecoder()
+        let currentFiles = target["files"] as? [String: [String: Any]]
+        let filesDict: [String: [String: Any]]
+        // Reuse the preflight GET when only the export time changed. Other devices,
+        // aliases and update notifications must still be processed on every poll.
+        if let currentFiles, let previous = currentFiles[localFname], previous["truncated"] as? Bool != true,
+           let text = previous["content"] as? String,
+           let remote = try? decoder.decode(DeviceSyncSnapshot.self, from: Data(text.utf8)),
+           !localSnapshot.needsUpload(over: remote) {
+            filesDict = currentFiles
+        } else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let content = String(decoding: try encoder.encode(localSnapshot), as: UTF8.self)
+            let body = try JSONSerialization.data(withJSONObject: ["files": [localFname: ["content": content]]])
+            let req = makeRequest(url: url, method: "PATCH", token: cleanToken, body: body)
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else {
+                throw GistSyncError.invalidResponse(code, extractErrorMessage(data))
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let files = obj["files"] as? [String: [String: Any]] else {
+                throw GistSyncError.malformedPayload
+            }
+            filesDict = files
+        }
+
         var peers: [DeviceSyncSnapshot] = []
         var releaseManifest: ReleaseManifest?
         var deviceDirectory: DeviceDirectoryConfig?
@@ -678,7 +691,8 @@ final class GistSyncService: @unchecked Sendable {
             var contentStr = meta["content"] as? String
 
             if truncated { contentStr = nil }
-            if contentStr == nil, let rawUrlStr = meta["raw_url"] as? String, let rawUrl = URL(string: rawUrlStr) {
+            if contentStr == nil, let rawUrlStr = meta["raw_url"] as? String,
+               let rawUrl = URL(string: rawUrlStr), rawUrl.scheme == "https", rawUrl.host == "gist.githubusercontent.com" {
                 var rawReq = URLRequest(url: rawUrl, timeoutInterval: 20)
                 rawReq.setValue("TokenUsageMonitor/1.5", forHTTPHeaderField: "User-Agent")
                 if let (rawData, rawResp) = try? await session.data(for: rawReq),
@@ -704,8 +718,7 @@ final class GistSyncService: @unchecked Sendable {
     ) async throws {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanId = normalizeGistId(gistId)
-        guard !cleanToken.isEmpty else { throw GistSyncError.missingToken }
-        guard !cleanId.isEmpty else { throw GistSyncError.missingGistId }
+        let (url, _) = try await privateSyncTarget(token: cleanToken, gistId: cleanId)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -716,7 +729,7 @@ final class GistSyncService: @unchecked Sendable {
             ]
         ]
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let req = makeRequest(url: URL(string: "https://api.github.com/gists/\(cleanId)")!, method: "PATCH", token: cleanToken, body: body)
+        let req = makeRequest(url: url, method: "PATCH", token: cleanToken, body: body)
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
@@ -731,8 +744,7 @@ final class GistSyncService: @unchecked Sendable {
     ) async throws {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanId = normalizeGistId(gistId)
-        guard !cleanToken.isEmpty else { throw GistSyncError.missingToken }
-        guard !cleanId.isEmpty else { throw GistSyncError.missingGistId }
+        let (url, _) = try await privateSyncTarget(token: cleanToken, gistId: cleanId)
 
         let fname = gistFilename(for: peerDeviceId)
         let payload: [String: Any] = [
@@ -741,7 +753,7 @@ final class GistSyncService: @unchecked Sendable {
             ]
         ]
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let req = makeRequest(url: URL(string: "https://api.github.com/gists/\(cleanId)")!, method: "PATCH", token: cleanToken, body: body)
+        let req = makeRequest(url: url, method: "PATCH", token: cleanToken, body: body)
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
@@ -751,28 +763,21 @@ final class GistSyncService: @unchecked Sendable {
         let safe = sanitizeDeviceId(peerDeviceId)
         let cachedURL = peersCacheDir.appendingPathComponent("\(safe).json")
         try? FileManager.default.removeItem(at: cachedURL)
+        try? FileManager.default.removeItem(at: peersCacheDir.appendingPathComponent("\(safe).readings"))
     }
 
     static func fetchReleaseManifestOnly(token: String, gistId: String) async throws -> ReleaseManifest? {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanId = normalizeGistId(gistId)
-        guard !cleanToken.isEmpty else { throw GistSyncError.missingToken }
-        guard !cleanId.isEmpty else { throw GistSyncError.missingGistId }
-
-        let req = makeRequest(url: URL(string: "https://api.github.com/gists/\(cleanId)")!, method: "GET", token: cleanToken)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code) else {
-            throw GistSyncError.invalidResponse(code, extractErrorMessage(data))
+        let (_, target) = try await privateSyncTarget(token: cleanToken, gistId: cleanId)
+        guard let files = target["files"] as? [String: [String: Any]] else { throw GistSyncError.malformedPayload }
+        guard let meta = files[AppUpdater.manifestFilename] else { return nil }
+        guard meta["truncated"] as? Bool != true, let text = meta["content"] as? String else {
+            throw AppUpdateError.malformedReleaseGist
         }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let filesDict = obj["files"] as? [String: [String: Any]],
-              let mMeta = filesDict[AppUpdater.manifestFilename],
-              let mContent = mMeta["content"] as? String,
-              let mData = mContent.data(using: .utf8) else {
-            return nil
-        }
-        return try? JSONDecoder().decode(ReleaseManifest.self, from: mData)
+        guard let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: Data(text.utf8)),
+              AppUpdater.validManifest(manifest) else { throw AppUpdateError.invalidManifest }
+        return manifest
     }
 
     private static func extractErrorMessage(_ data: Data) -> String {

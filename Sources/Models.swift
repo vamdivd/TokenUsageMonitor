@@ -312,9 +312,6 @@ struct QuotaSamplePoint: Codable {
     let usedPercent: Double
     let windowMinutes: Int
     let resetsAt: Date
-    let deltaTokens: Int64
-    let deltaCostFactors: [Double] // [uncachedIn, cacheRead, cacheWrite, output] in tokens for pricing lookup
-    let model: String
 }
 
 struct QuotaTokenEstimate {
@@ -332,11 +329,18 @@ struct QuotaTokenEstimate {
     let costPerPercentUSD: Double?
     let isSameCycleCalibrated: Bool
     var estimatedRemainingTurns: Int? = nil
+
+    static func observedOnly(percent: Double, localTokens: Int64, localCost: Double, peerTokens: Int64) -> Self {
+        Self(totalUsedPercent: percent, localUsedPercent: 0, syncedPeersUsedPercent: 0, otherUsedPercent: percent,
+             localExactTokens: localTokens, localExactCostUSD: localCost, syncedPeersExactTokens: peerTokens,
+             otherEstimatedTokens: nil, otherEstimatedCostUSD: nil, remainingEstimatedTokens: nil,
+             tokensPerPercent: nil, costPerPercentUSD: nil, isSameCycleCalibrated: false)
+    }
 }
 
 // MARK: - Multi-Device Gist Sync Wire Models (Cross-Platform JSON Schema v1)
 
-struct SyncedHourBucket: Codable {
+struct SyncedHourBucket: Codable, Equatable {
     let hourEpoch: Int64
     let model: String
     let calls: Int
@@ -347,7 +351,7 @@ struct SyncedHourBucket: Codable {
     let reasoning: Int64
 }
 
-struct SyncedSessionSummary: Codable {
+struct SyncedSessionSummary: Codable, Equatable {
     let provider: String
     let sourceTag: String
     let sessionId: String
@@ -362,7 +366,7 @@ struct SyncedSessionSummary: Codable {
     let hourlyBuckets: [SyncedHourBucket]
 }
 
-struct SyncedRateLimit: Codable {
+struct SyncedRateLimit: Codable, Equatable {
     let observedAtEpoch: Double
     let planType: String
     let usedPercent: Double
@@ -396,6 +400,20 @@ struct DeviceSyncSnapshot: Codable {
     var agyRateLimit: SyncedRateLimit? = nil
     var agyPartnerRateLimit: SyncedRateLimit? = nil
     let sessions: [SyncedSessionSummary]
+
+    /// A new quota observation matters even when its percentage has not moved.
+    func needsUpload(over previous: DeviceSyncSnapshot) -> Bool {
+        let age = exportedAtEpoch - previous.exportedAtEpoch
+        guard age >= 0, age < 3600, schemaVersion == previous.schemaVersion,
+              deviceId == previous.deviceId, deviceName == previous.deviceName, platform == previous.platform,
+              rateLimit == previous.rateLimit, agyRateLimit == previous.agyRateLimit,
+              agyPartnerRateLimit == previous.agyPartnerRateLimit,
+              sessions.count == previous.sessions.count else { return true }
+        func ordered(_ a: SyncedSessionSummary, _ b: SyncedSessionSummary) -> Bool {
+            (a.provider, a.sessionId) < (b.provider, b.sessionId)
+        }
+        return sessions.sorted(by: ordered) != previous.sessions.sorted(by: ordered)
+    }
 }
 
 struct DeviceDirectoryConfig: Codable, Equatable {
@@ -486,6 +504,7 @@ struct ScanResult {
     let agyPartnerWeeklyEstimate: QuotaTokenEstimate?
     let elapsedMs: Double
     var quotaReadings: [QuotaReading] = []
+    var statistics = ScanStatistics()
 }
 
 // MARK: - Aggregates

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import socket
 import subprocess
 import sys
@@ -77,6 +78,24 @@ def gh_request(url: str, method: str, token: str, payload: Optional[Dict[str, An
         return json.loads(resp.read().decode("utf-8"))
 
 
+def is_private_channel(meta: Dict[str, Any], *, release: bool) -> bool:
+    if meta.get("public") is not False:
+        return False
+    files = meta.get("files") or {}
+    is_release = "Private App Release Channel" in (meta.get("description") or "") or "00-RELEASE.md" in files
+    has_devices = any(k.startswith("token-usage-device-") for k in files)
+    return is_release and not has_devices if release else not is_release
+
+
+def checked_channel(token: str, gist_id: str, *, release: bool) -> Dict[str, Any]:
+    if not re.fullmatch(r"[0-9a-fA-F]+", gist_id):
+        raise ValueError("Gist ID 格式无效")
+    meta = gh_request(f"https://api.github.com/gists/{gist_id}", "GET", token)
+    if not is_private_channel(meta, release=release):
+        raise ValueError("目标 Gist 的可见性或通道类型不符，已取消发布")
+    return meta
+
+
 def discover_sync_or_release_gist(token: str, marker: str, file_prefix: str = "") -> str:
     headers = {
         "Accept": "application/vnd.github+json",
@@ -88,6 +107,8 @@ def discover_sync_or_release_gist(token: str, marker: str, file_prefix: str = ""
     with urllib.request.urlopen(req, timeout=30) as resp:
         items = json.loads(resp.read().decode("utf-8"))
     for it in items if isinstance(items, list) else []:
+        if not is_private_channel(it, release=marker == RELEASE_MARKER):
+            continue
         desc = str(it.get("description") or "")
         files = it.get("files") or {}
         if marker in desc or (file_prefix and any(k.startswith(file_prefix) for k in files)):
@@ -128,12 +149,15 @@ def main() -> int:
         print("错误: 未找到关联的私密同步账本 Gist。", file=sys.stderr)
         return 1
 
+    checked_channel(token, sync_gist_id, release=False)
     with tempfile.TemporaryDirectory() as tmp:
         zip_path = os.path.join(tmp, "TokenUsageMonitor.zip")
         subprocess.check_call(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app_path, zip_path])
         with open(zip_path, "rb") as f:
             zip_bytes = f.read()
 
+    if not 0 < len(zip_bytes) <= 60 * 1024 * 1024:
+        raise ValueError("更新包大小应在 1 字节至 60 MiB 之间")
     sha256_hex = hashlib.sha256(zip_bytes).hexdigest()
     b64_text = base64.b64encode(zip_bytes).decode("ascii")
     chunks: List[str] = [b64_text[i : i + CHUNK_SIZE] for i in range(0, len(b64_text), CHUNK_SIZE)]
@@ -151,7 +175,7 @@ def main() -> int:
 
     print("==> [2/3] 正在上传分片至私密更新通道 Gist…")
     if release_gist_id:
-        existing = gh_request(f"https://api.github.com/gists/{release_gist_id}", "GET", token)
+        existing = checked_channel(token, release_gist_id, release=True)
         for old_k in (existing.get("files") or {}).keys():
             if old_k.startswith(CHUNK_PREFIX) and old_k not in files_payload:
                 files_payload[old_k] = None
