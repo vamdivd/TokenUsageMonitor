@@ -5,8 +5,8 @@ sandbox="$(mktemp -d "${TMPDIR:-/tmp}/TokenUsageTests.XXXXXX")"
 trap 'rm -rf "$sandbox"' EXIT
 mkdir -p "$sandbox/home"
 swiftc -parse-as-library -swift-version 5 -lsqlite3 \
-  Sources/{Models,SessionCache,UsageCollector,QuotaHistory,QuotaProgress,GistSyncService,AppUpdater}.swift \
-  Tests/{MonitorTests,UpdateTests,ProgressTests}.swift -o "$sandbox/MonitorTests"
+  Sources/{Models,CodexSpeed,SessionCache,UsageCollector,QuotaHistory,QuotaProgress,GistSyncService,AppUpdater}.swift \
+  Tests/{MonitorTests,UpdateTests,ProgressTests,SpeedTests}.swift -o "$sandbox/MonitorTests"
 cp Resources/pricing.json "$sandbox/pricing.json"
 export CFFIXED_USER_HOME="$sandbox/home" HOME="$sandbox/home" CODEX_HOME="$sandbox/home/custom-codex"
 "$sandbox/MonitorTests" "$@"

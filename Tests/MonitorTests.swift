@@ -13,9 +13,9 @@ import SQLite3
         checked += 1
     }
 
-    static func event(_ date: Date, _ tokens: Int64, _ model: String = "gpt-5", cache: Int64 = 0) -> UsageEvent {
+    static func event(_ date: Date, _ tokens: Int64, _ model: String = "gpt-5", cache: Int64 = 0, speed: CodexSpeed? = .standard) -> UsageEvent {
         UsageEvent(timestamp: date, model: model, uncachedInput: tokens - cache, cacheRead: cache,
-                   cacheWrite: 0, output: 0, reasoning: 0, contextSize: tokens)
+                   cacheWrite: 0, output: 0, reasoning: 0, contextSize: tokens, speed: speed)
     }
 
     static func scan(_ events: [UsageEvent], _ readings: [QuotaReading], remote: Bool = false,
@@ -273,7 +273,7 @@ import SQLite3
     static func checkCacheRecovery() throws {
         let fm = FileManager.default
         let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let url = dir.appendingPathComponent("TokenUsageMonitor/parse-cache-v8.sqlite")
+        let url = dir.appendingPathComponent("TokenUsageMonitor/parse-cache-v9.sqlite")
         guard url.path.contains("TokenUsageTests.") else { fatalError("unexpected test cache path") }
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
@@ -368,11 +368,13 @@ import SQLite3
               UsageCollectorEngine.codexHome == NSHomeDirectory() + "/custom-codex" else { fatalError("Run scripts/test.sh") }
         try checkCycles()
         try checkProgress()
+        try checkSpeeds()
         checkAggregation()
         try checkFiles()
         try checkIncrementalScan()
         try checkRecordedUsage()
         try checkCacheRecovery()
+        try checkSpeedLogs()
         try await checkSync()
         try await checkUpdates()
         try checkSwap()

@@ -50,6 +50,22 @@ struct CurrentQuotas: View {
                 }
                 .buttonStyle(.link)
             }
+            if let today = store.todayCodexSpeed {
+                HStack(spacing: 12) {
+                    Image(systemName: "bolt.fill").foregroundStyle(Palette.codex)
+                    Text("今日 · 本机 Codex").fontWeight(.medium)
+                    Spacer(minLength: 2)
+                    Text("原始 \(Formatters.tokens(today.rawTokens))")
+                    Divider().frame(height: 12)
+                    Text("快速占比 " + today.fastLabel)
+                    Divider().frame(height: 12)
+                    Text("折算 " + (today.roundedAmount.map(Formatters.tokens) ?? "—")).foregroundStyle(Palette.codex)
+                }
+                .font(.callout).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Palette.codex.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+                .help("今日 00:00 起 · 快速 \(today.fastCalls) / \(today.calls) 次 · 按原始 Token 计算快速占比。\(today.rule)")
+            }
             ProgressNotice(store: store)
             if groups.isEmpty {
                 Label("暂未收到额度读数。使用 Codex 或启动 Antigravity 后，这里会显示可用窗口。", systemImage: "clock")
@@ -120,7 +136,7 @@ struct CurrentQuotas: View {
                                 summary.fixedSize()
                                 Spacer(minLength: 0)
                                 VStack(alignment: .trailing, spacing: 4) {
-                                    Text("估算满额较上轮").font(.caption).foregroundStyle(.secondary)
+                                    Text(pool == .codex ? "折算满额较上轮" : "估算满额较上轮").font(.caption).foregroundStyle(.secondary)
                                     Text(comparison)
                                         .font(.system(size: 15, weight: .semibold, design: .rounded))
                                         .monospacedDigit()
@@ -144,6 +160,24 @@ struct CurrentQuotas: View {
             .accessibilityLabel("\(pool.name)，\(w.limitTitle)，已用 \(Formatters.percent(used))，" +
                 (recorded ? "已记录 \(amount) Token，" : "") + w.shortCountdownText() +
                 (comparison.map { "，估算满额较上轮 \($0)" } ?? ""))
+            if let speed = cycle?.localSpeed {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bolt.fill").foregroundStyle(pool.tint)
+                        Text("本轮最近 · " + (speed.latestMode?.name ?? "未知"))
+                        Spacer(minLength: 2)
+                        Text("快速占比 " + speed.fastLabel)
+                    }
+                    HStack(spacing: 5) {
+                        Text("本机原始 " + Formatters.tokens(speed.rawTokens))
+                        Spacer(minLength: 2)
+                        Text("折算 " + (speed.roundedAmount.map(Formatters.tokens) ?? "—"))
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .monospacedDigit().font(.callout).lineLimit(1).minimumScaleFactor(0.77)
+                .padding(.horizontal, 9).help(speed.rule + "。按本轮本机原始 Token 计算快速占比。")
+            }
             if expanded {
                 detail(item, cycle: cycle, reset: reset)
             }
@@ -169,8 +203,8 @@ struct CurrentQuotas: View {
                 let turns = qe?.estimatedRemainingTurns.map { " · \(Formatters.turns($0))" } ?? ""
                 LabeledContent("剩余估算", value: "≈\(Formatters.tokens(remaining))\(turns)")
             }
-            if let capacity = cycle?.estimatedCapacity {
-                LabeledContent("满额估算", value: "≈\(Formatters.tokens(capacity))")
+            if let capacity = cycle?.comparisonCapacity {
+                LabeledContent(cycle?.pool == .codex ? "折算满额估算" : "满额估算", value: "≈\(Formatters.tokens(capacity))")
             }
             if let cycle {
                 if let change = cycle.changePercent {

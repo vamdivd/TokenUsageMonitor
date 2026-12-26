@@ -13,6 +13,7 @@ final class UsageStore: ObservableObject {
     /// Dashboard numbers honoring the filters below.
     @Published var snapshot: DashboardSnapshot?
     @Published var isRefreshing = false
+    @Published private(set) var todayCodexSpeed: SpeedTotals?
     @Published var quotaCycles: [QuotaCycle] = []
     @Published var historyPool: QuotaPool = .codex {
         didSet {
@@ -476,6 +477,7 @@ final class UsageStore: ObservableObject {
         lastMergedScan = merged
         overview = engine.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
         quotaCycles = QuotaHistory.cycles(local: raw, merged: merged)
+        todayCodexSpeed = QuotaHistory.todaySpeed(local: raw, cycles: quotaCycles)
         updateProgressSignals()
         reaggregateSynchronously()
     }
@@ -495,12 +497,14 @@ final class UsageStore: ObservableObject {
             let ov = eng.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
             let snap = current.aggregate(merged, using: eng, overview: ov)
             let history = QuotaHistory.cycles(local: raw, merged: merged)
+            let todaySpeed = QuotaHistory.todaySpeed(local: raw, cycles: history)
             DispatchQueue.main.async {
                 guard let self, self.mergeRevision == revision else { return }
                 self.filterRevision += 1
                 self.lastMergedScan = merged
                 self.overview = ov
                 self.quotaCycles = history
+                self.todayCodexSpeed = todaySpeed
                 if current == self.filters {
                     self.snapshot = snap
                 } else {
@@ -1328,6 +1332,23 @@ final class UsageStore: ObservableObject {
         let alerts = ProgressSignal.active(in: quotaCycles, threshold: progressThreshold)
         progressSignals = alerts
         guard canUseUserNotifications else { return }
+        // A pre-1.10 notification used raw tokens. Retire only those obsolete
+        // Codex notices, leaving all other alerts and valid cooldowns intact.
+        let prefs = UserDefaults.standard
+        if !prefs.bool(forKey: "speedNoticeMigration1"), !quotaCycles.isEmpty {
+            for period in QuotaPeriod.allCases {
+                let id = "codex-\(period.rawValue)"
+                let key = "quotaProgressNoticeV1." + id
+                if let reset = prefs.object(forKey: key) as? Double,
+                   let cycle = quotaCycles.first(where: { $0.pool == .codex && $0.period == period &&
+                       abs($0.reset.timeIntervalSince1970 - reset) <= 60 && $0.end > Date() }),
+                   !alerts.contains(where: { $0.cycle.id == cycle.id }) {
+                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["\(key).\(Int(reset))"])
+                    prefs.removeObject(forKey: key)
+                }
+            }
+            prefs.set(true, forKey: "speedNoticeMigration1")
+        }
         for alert in alerts {
             let key = "quotaProgressNoticeV1." + alert.id
             let reset = alert.cycle.reset.timeIntervalSince1970

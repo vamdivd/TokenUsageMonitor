@@ -140,6 +140,7 @@ struct UsageEvent: Codable {
     let reasoning: Int64
     let contextSize: Int64
     var callCount: Int = 1
+    var speed: CodexSpeed? = nil
 
     var totalInput: Int64 { uncachedInput + cacheRead + cacheWrite }
     var totalTokens: Int64 { totalInput + output }
@@ -353,6 +354,7 @@ struct SyncedHourBucket: Codable, Equatable {
     let cacheWrite: Int64
     let output: Int64
     let reasoning: Int64
+    var speed: String? = nil
 }
 
 struct SyncedSessionSummary: Codable, Equatable {

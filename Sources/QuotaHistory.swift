@@ -53,6 +53,9 @@ struct QuotaCycle: Identifiable, Codable {
     var changePercent: Double?
     var comparisonNote: String = ""
     var progress: QuotaProgress?
+    var localSpeed: SpeedTotals?
+    var adjustedCapacity: Int64?
+    var comparisonCapacity: Int64? { pool == .codex ? adjustedCapacity : estimatedCapacity }
 
     var id: String { "\(pool.rawValue)-\(period.rawValue)-\(reset.timeIntervalSince1970)" }
     var endedEarly: Bool { reset.timeIntervalSince(end) > 60 }
@@ -92,8 +95,12 @@ struct QuotaCycle: Identifiable, Codable {
             comparisonNote = "缓存或输出占比变化较大，暂不比较。"
             return
         }
-        changePercent = rawChangePercent
-        let delta = (estimatedCapacity ?? 0) - (previous.estimatedCapacity ?? 0)
+        guard let current = comparisonCapacity, let prior = previous.comparisonCapacity, prior > 0 else {
+            comparisonNote = "采样中缺少速度记录或适用倍率，暂停满额比较。"
+            return
+        }
+        changePercent = 100 * (Double(current) / Double(prior) - 1)
+        let delta = current - prior
         if delta == 0 {
             comparisonNote = "按相近的用法估算，本轮满额与上一轮持平。"
         } else {
@@ -134,6 +141,8 @@ enum QuotaHistory {
     }
 
     private struct Sample {
+        let codexPlan: String?
+        var speeds = SpeedTotals()
         var tokens: Int64 = 0
         var points: Double = 0
         var cached: Int64 = 0
@@ -143,6 +152,7 @@ enum QuotaHistory {
         mutating func add(_ span: Double, events: ArraySlice<UsageEvent>) {
             var added: Int64 = 0
             for e in events {
+                if let codexPlan { speeds.add(e, plan: codexPlan) }
                 added += e.totalTokens
                 cached += e.cacheRead
                 output += e.output
@@ -157,7 +167,7 @@ enum QuotaHistory {
         // Gist peers carry hourly usage, not per-request timestamps. For a cycle
         // observed near zero, a separate coarse estimate can use all known devices.
         static func hourly(_ points: [QuotaReading], usage: ArraySlice<UsageEvent>,
-                           peers: ArraySlice<UsageEvent>) -> Sample? {
+                           peers: ArraySlice<UsageEvent>, codexPlan: String?) -> Sample? {
             guard let first = points.first, let last = points.last,
                   first.percent <= 5, last.percent >= 5, last.percent - first.percent >= 4,
                   !peers.isEmpty, last.timestamp > first.timestamp else { return nil }
@@ -169,10 +179,11 @@ enum QuotaHistory {
                 peak = max(peak, p.percent)
             }
             guard peak - last.percent <= 1 else { return nil }
-            var result = Sample()
+            var result = Sample(codexPlan: codexPlan)
             let end = last.timestamp
             for (series, cutoff) in [(usage, end), (peers, end.addingTimeInterval(1800))] {
                 for event in series where event.timestamp <= cutoff {
+                    if let codexPlan { result.speeds.add(event, plan: codexPlan) }
                     result.tokens += event.totalTokens
                     result.cached += event.cacheRead
                     result.output += event.output
@@ -188,11 +199,28 @@ enum QuotaHistory {
             guard points >= 5, tokens > 0 else { return nil }
             return Int64(exactly: (Double(tokens) * 100 / points).rounded())
         }
+        var adjustedCapacity: Int64? {
+            guard points >= 5, let amount = speeds.adjustedTokens, amount > 0 else { return nil }
+            return Int64(exactly: (amount * 100 / points).rounded())
+        }
         var dominantModel: String? {
             guard let best = models.max(by: { $0.value < $1.value }),
                   Double(best.value) >= Double(tokens) * 0.8 else { return nil }
             return best.key
         }
+    }
+
+    static func todaySpeed(local: ScanResult, cycles: [QuotaCycle], now: Date = Date()) -> SpeedTotals? {
+        let start = Formatters.calendarUTC8.startOfDay(for: now)
+        let plans = cycles.filter { $0.pool == .codex && $0.end > start && $0.start <= now }
+        let calls = local.sessions.lazy.filter { $0.isLocalDevice && $0.parsed.provider == "codex" }
+            .flatMap { $0.parsed.events }.filter { $0.timestamp >= start && $0.timestamp <= now }
+        var totals = SpeedTotals()
+        for event in calls.sorted(by: { $0.timestamp < $1.timestamp }) {
+            let plan = plans.first { $0.start <= event.timestamp && event.timestamp < $0.end }?.plan ?? "未知"
+            totals.add(event, plan: plan)
+        }
+        return totals.calls > 0 ? totals : nil
     }
 
     static func current(in cycles: [QuotaCycle], pool: QuotaPool, window: RateLimitWindowInfo,
@@ -293,12 +321,13 @@ enum QuotaHistory {
                     let usage = localUsage[...].between(start, end).prefix { $0.timestamp <= now }
                     // Synced events are represented at the midpoint of each hour.
                     let peers = peerUsage[...].between(start, end)
-                    var sample = Sample()
+                    let codexPlan = pool == .codex ? plan : nil
+                    var sample = Sample(codexPlan: codexPlan)
                     let precise = points.filter { !$0.remote }.map { ($0.timestamp, $0.percent) }
                     measureBursts(precise, events: usage, peers: peerUsage[...]) { span, measured in
                         sample.add(span, events: measured)
                     }
-                    let coarse = sample.points < 20 ? Sample.hourly(points, usage: usage, peers: peers) : nil
+                    let coarse = sample.points < 20 ? Sample.hourly(points, usage: usage, peers: peers, codexPlan: codexPlan) : nil
                     if let coarse { sample = coarse }
                     let localTokens = usage.reduce(Int64(0)) { $0 + $1.totalTokens }
                     let peerTokens = peers.reduce(Int64(0)) { $0 + $1.totalTokens }
@@ -315,8 +344,15 @@ enum QuotaHistory {
                     let lower = shared.firstAfter(start.addingTimeInterval(-1800))
                     let upper = shared.firstAfter(end.addingTimeInterval(1800), inclusive: true)
                     let overlapsCopy = !copies[...].between(start.addingTimeInterval(-1800), end.addingTimeInterval(1800)).isEmpty
+                    let onDevice = deviceUsage[...].between(start, end).prefix { $0.timestamp <= now }
+                    if let codexPlan {
+                        var speeds = SpeedTotals()
+                        for event in onDevice { speeds.add(event, plan: codexPlan) }
+                        if speeds.rawTokens > 0 { cycle.localSpeed = speeds }
+                        cycle.adjustedCapacity = sample.adjustedCapacity
+                    }
                     cycle.progress = QuotaProgress.build(readings: precise, overlapsCopy: overlapsCopy,
-                        usage: deviceUsage[...].between(start, end), start: start, shared: shared[lower..<upper])
+                        usage: onDevice, start: start, shared: shared[lower..<upper], codexPlan: codexPlan)
                     cycle.compare(to: previous)
                     result.append(cycle)
                     previous = cycle

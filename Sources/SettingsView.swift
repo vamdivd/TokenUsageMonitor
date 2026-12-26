@@ -71,7 +71,7 @@ struct SettingsView: View {
                 Text("额度变化")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("对照前 3 轮的可比记录。两个进度点都明显下降且通过复核时，每个额度窗口每轮最多通知一次。")
+                    Text("对照前 3 轮的可比记录。Codex 按速度折算后判断，模式不全时暂停提醒。两个进度点都通过复核后，每个窗口每轮最多通知一次。")
                     if let warning = store.notificationWarning, store.progressNotificationsEnabled {
                         Text(warning).foregroundStyle(Palette.decrease)
                     }

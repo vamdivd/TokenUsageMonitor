@@ -4,7 +4,9 @@ struct QuotaHistoryPage: View {
     @ObservedObject var store: UsageStore
 
     @ViewState private var recordedMode = false
+    @ViewState private var showRaw = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var codex: Bool { store.historyPool == .codex }
     private var accent: Color { store.historyPool.tint }
 
     var body: some View {
@@ -109,17 +111,47 @@ struct QuotaHistoryPage: View {
                 .fixedSize()
             }
             .lineLimit(1)
-            HStack(alignment: .top, spacing: 18) {
-                metric("已记录 Token", value: recorded(cycle),
-                       caption: "本机 \(Formatters.tokens(cycle.localTokens)) · 同步 \(Formatters.tokens(cycle.peerTokens))")
-                metric("估算满额 Token", value: cycle.estimatedCapacity.map { "≈" + count($0) } ?? "—",
-                       caption: cycle.estimatedCapacity == nil ? "样本不足" : (cycle.hourlyEstimate ? "多机按小时粗估" : "本机连续采样"), tint: accent)
-                metric("较上一轮", value: comparable ? delta(cycle) : "—",
-                       caption: comparable ? "相近用法下的变化" :
-                        (cycle.rawChangePercent == nil ? "暂不可比" : "仅数值差 \(delta(cycle))"),
-                       tint: changeColor(cycle))
+            if codex {
+                if let speed = cycle.localSpeed {
+                    HStack(alignment: .top, spacing: 18) {
+                        metric("本机原始 Token", value: count(speed.rawTokens),
+                               caption: "\(Formatters.integer(speed.calls)) 次调用")
+                        metric("快速模式占比", value: speed.fastLabel,
+                               caption: "快速 \(Formatters.tokens(speed.fastTokens)) · 标准 \(Formatters.tokens(speed.standardTokens))")
+                        metric("本机折算用量", value: speed.roundedAmount.map(count) ?? "—",
+                               caption: speed.rule, tint: accent)
+                    }.textSelection(.enabled)
+                    if speed.unknownTokens > 0 || speed.ultrafastTokens > 0 {
+                        Text("未知模式 \(count(speed.unknownTokens)) Token · 极速模式 \(count(speed.ultrafastTokens)) Token")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("本轮没有本机调用，无法计算本机快速占比。").foregroundStyle(.secondary)
+                }
+                HStack(spacing: 12) {
+                    Text("已记录 \(Formatters.tokens(cycle.recordedTokens)) Token（含同步）")
+                    Spacer()
+                    if let full = cycle.adjustedCapacity {
+                        Text("折算满额 ≈" + count(full))
+                    } else if let full = cycle.estimatedCapacity {
+                        Text("原始满额 ≈" + count(full))
+                    }
+                    Text("较上轮 " + (comparable ? delta(cycle) : "—")).foregroundStyle(changeColor(cycle))
+                }
+                .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+            } else {
+                HStack(alignment: .top, spacing: 18) {
+                    metric("已记录 Token", value: recorded(cycle),
+                           caption: "本机 \(Formatters.tokens(cycle.localTokens)) · 同步 \(Formatters.tokens(cycle.peerTokens))")
+                    metric("估算满额 Token", value: cycle.estimatedCapacity.map { "≈" + count($0) } ?? "—",
+                           caption: cycle.estimatedCapacity == nil ? "样本不足" : (cycle.hourlyEstimate ? "多机按小时粗估" : "本机连续采样"), tint: accent)
+                    metric("较上一轮", value: comparable ? delta(cycle) : "—",
+                           caption: comparable ? "相近用法下的变化" :
+                            (cycle.rawChangePercent == nil ? "暂不可比" : "仅数值差 \(delta(cycle))"),
+                           tint: changeColor(cycle))
+                }
+                .textSelection(.enabled)
             }
-            .textSelection(.enabled)
             if rows.count >= 3 { timeline(rows, selectedIndex: index) }
             Divider()
             VStack(alignment: .leading, spacing: 5) {
@@ -145,18 +177,22 @@ struct QuotaHistoryPage: View {
         let countShown = min(12, rows.count)
         let first = min(max(0, selectedIndex - countShown / 2), rows.count - countShown)
         let visible = Array(rows[first..<(first + countShown)].reversed())
-        let hasCapacity = visible.contains { $0.estimatedCapacity != nil }
-        let showRecorded = recordedMode || !hasCapacity
-        let peak = max(1, visible.compactMap { showRecorded ? $0.recordedTokens : $0.estimatedCapacity }.max() ?? 0)
+        let canChoose = codex || visible.contains { $0.estimatedCapacity != nil }
+        let showRecorded = codex ? showRaw : recordedMode || !canChoose
+        func amount(_ cycle: QuotaCycle) -> Int64? {
+            guard codex else { return showRecorded ? cycle.recordedTokens : cycle.estimatedCapacity }
+            return showRecorded ? cycle.localSpeed?.rawTokens : cycle.localSpeed?.roundedAmount
+        }
+        let peak = max(1, visible.compactMap(amount).max() ?? 0)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("周期趋势").font(.headline)
+                Text(codex ? "本机周期用量" : "周期趋势").font(.headline)
                 Text("按重置时间排列").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                if hasCapacity {
-                    Picker("趋势指标", selection: $recordedMode) {
-                        Text("估算满额").tag(false)
-                        Text("已记录").tag(true)
+                if canChoose {
+                    Picker("趋势指标", selection: codex ? $showRaw : $recordedMode) {
+                        Text(codex ? "折算用量" : "估算满额").tag(false)
+                        Text(codex ? "原始 Token" : "已记录").tag(true)
                     }
                     .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
                 } else {
@@ -165,8 +201,8 @@ struct QuotaHistoryPage: View {
             }
             HStack(alignment: .bottom, spacing: 4) {
                 ForEach(visible) { item in
-                    column(item, value: showRecorded ? item.recordedTokens : item.estimatedCapacity,
-                           peak: peak, selected: item.id == rows[selectedIndex].id, recorded: showRecorded)
+                    column(item, value: amount(item), peak: peak,
+                           selected: item.id == rows[selectedIndex].id, recorded: showRecorded)
                 }
             }
         }
@@ -176,6 +212,7 @@ struct QuotaHistoryPage: View {
         let missing = value == nil || (recorded && value == 0 && row.lastPercent > 0)
         let label = missing ? "—" : Formatters.compactTokens(value ?? 0)
         let full = missing ? "未采到" : count(value ?? 0) + " Token"
+        let kind = codex ? (recorded ? "本机原始" : "本机折算") : (recorded ? "已记录" : "估算满额")
         let dateLabel = Formatters.monthDayShort.string(from: row.end)
         let height = 61 * CGFloat(value ?? 0) / CGFloat(peak)
         return Button {
@@ -207,8 +244,8 @@ struct QuotaHistoryPage: View {
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(NavigationRowStyle(selected: selected))
-        .help("\(date(row.end)) · \(recorded ? "已记录" : "估算满额") \(full)")
-        .accessibilityLabel("\(date(row.end))，\(recorded ? "已记录" : "估算满额") \(full)")
+        .help("\(date(row.end)) · \(kind) \(full)")
+        .accessibilityLabel("\(date(row.end))，\(kind) \(full)")
     }
 
     private func metric(_ title: String, value: String, caption: String, tint: Color = .primary) -> some View {
@@ -226,7 +263,7 @@ struct QuotaHistoryPage: View {
     }
 
     private func history(_ rows: [QuotaCycle], selected: QuotaCycle, showDetail: @escaping () -> Void) -> some View {
-        let scale = Double(rows.compactMap(\.estimatedCapacity).max() ?? 1)
+        let scale = rows.compactMap { codex ? $0.localSpeed?.adjustedTokens : $0.estimatedCapacity.map(Double.init) }.max() ?? 1
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("周期明细").font(.cardTitle)
@@ -237,9 +274,9 @@ struct QuotaHistoryPage: View {
             HStack(spacing: 12) {
                 Text("结束 / 重置时间").frame(width: 132, alignment: .leading)
                 Text("末次已用").frame(width: 64, alignment: .trailing)
-                Text("已记录 Token").frame(width: 124, alignment: .trailing)
-                Text("估算满额 Token").frame(maxWidth: .infinity, alignment: .trailing)
-                Text("较上轮").frame(width: 76, alignment: .trailing)
+                Text(codex ? "本机原始 Token" : "已记录 Token").frame(width: 124, alignment: .trailing)
+                Text(codex ? "本机折算用量" : "估算满额 Token").frame(maxWidth: .infinity, alignment: .trailing)
+                Text(codex ? "快速占比" : "较上轮").frame(width: 76, alignment: .trailing)
             }
             .font(.callout)
             .foregroundStyle(.secondary)
@@ -269,19 +306,25 @@ struct QuotaHistoryPage: View {
             }
             .frame(width: 132, alignment: .leading)
             Text(Formatters.percent(row.lastPercent)).frame(width: 64, alignment: .trailing)
-            Text(recorded(row)).frame(width: 124, alignment: .trailing)
+            Text(codex ? (row.localSpeed.map { count($0.rawTokens) } ?? "—") : recorded(row))
+                .frame(width: 124, alignment: .trailing)
             HStack(spacing: 8) {
-                if let capacity = row.estimatedCapacity {
+                let amount = codex ? row.localSpeed?.roundedAmount : row.estimatedCapacity
+                if let capacity = amount {
                     InlineBar(ratio: Double(capacity) / max(1, scale), color: accent, height: 7)
-                    Text("≈" + count(capacity)).frame(width: 126, alignment: .trailing)
+                    Text((codex ? "" : "≈") + count(capacity)).frame(width: 126, alignment: .trailing)
                 } else {
                     Text("—").foregroundStyle(.secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
             VStack(alignment: .trailing, spacing: 1) {
-                Text(delta(row)).foregroundStyle(changeColor(row))
-                if row.changePercent == nil && row.rawChangePercent != nil {
+                if codex {
+                    Text(row.localSpeed?.fastLabel ?? "—").minimumScaleFactor(0.72)
+                } else {
+                    Text(delta(row)).foregroundStyle(changeColor(row))
+                }
+                if !codex && row.changePercent == nil && row.rawChangePercent != nil {
                     Text("仅数值差").font(.caption2).foregroundStyle(.secondary)
                 }
             }
@@ -302,7 +345,7 @@ struct QuotaHistoryPage: View {
     }
     private func count(_ value: Int64) -> String { value.formatted(.number.locale(Locale(identifier: "zh_CN"))) }
     private func delta(_ cycle: QuotaCycle) -> String {
-        guard let change = cycle.rawChangePercent else { return "—" }
+        guard let change = codex ? cycle.changePercent : cycle.rawChangePercent else { return "—" }
         return String(format: "%+.1f%%", change)
     }
     private func changeColor(_ cycle: QuotaCycle) -> Color {

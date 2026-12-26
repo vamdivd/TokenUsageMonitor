@@ -44,6 +44,34 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(snap["rateLimit"]["secondaryResetsAtEpoch"], 4567)
         self.assertEqual(snap["sessions"][0]["hourlyBuckets"][0]["calls"], 1)
 
+    def test_speed_tiers_in_same_hour_and_switches(self):
+        path = self.home / "codex/sessions/log.jsonl"
+        path.parent.mkdir(parents=True)
+        def setting(tier, thread="a"):
+            return dict(type="event_msg", payload=dict(type="thread_settings_applied", thread_id=thread,
+                        thread_settings=dict(model="gpt-6.3-astra", service_tier=tier)))
+        def call(n, **extra):
+            return dict(type="token_usage_record", payload=dict(thread_id="a", model="gpt-6.3-astra",
+                        usage=dict(input_tokens=n), **extra))
+        items = [call(1), setting("default"), call(2), setting("priority"), setting("standard", "b"),
+                 call(3), call(4, service_tier="default"), call(5), setting("auto"), call(6)]
+        path.write_text("".join(json.dumps(dict(row, timestamp=1000+i))+"\n" for i,row in enumerate(items)))
+        snap = agent.collect_device_snapshot("dev", "test", query_daemon=False)
+        hours = snap["sessions"][0]["hourlyBuckets"]
+        self.assertEqual({b.get("speed"): (b["uncachedInput"], b["calls"]) for b in hours},
+                         {"standard": (6,2), "fast": (8,2), None: (7,2)})
+        self.assertNotIn("thread_id", json.dumps(hours))
+
+    def test_fallback_count_inherits_speed(self):
+        path = self.home / "codex/sessions/log.jsonl"
+        path.parent.mkdir(parents=True)
+        a = dict(type="turn_context", timestamp=1000, payload=dict(model="gpt-6.3-astra", service_tier="fast"))
+        b = dict(type="event_msg", timestamp=1001, payload=dict(type="token_count", info=dict(
+            last_token_usage=dict(input_tokens=15), total_token_usage=dict(total_tokens=15))))
+        path.write_text(json.dumps(a)+"\n"+json.dumps(b)+"\n")
+        snap = agent.collect_device_snapshot("dev", "test", query_daemon=False)
+        self.assertEqual(snap["sessions"][0]["hourlyBuckets"][0]["speed"], "fast")
+
     def test_duplicate_session_prefers_more_calls_then_newer_file(self):
         for home, steps in [("antigravity", 2), ("antigravity-cli", 1)]:
             path = self.home / ".gemini" / home / "brain/same/.system_generated/logs/transcript.jsonl"

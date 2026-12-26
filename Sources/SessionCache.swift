@@ -21,6 +21,7 @@ struct CodexCheckpoint: Codable {
     let prefixDigest: Data
     let previousTotal: Int64
     let hasUsageRecords: Bool
+    let speedContext: CodexSpeedContext
 }
 
 struct FileCacheRecord: Codable {
@@ -44,7 +45,7 @@ final class SessionCache {
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } catch { return nil }
-        let path = dir.appendingPathComponent("parse-cache-v8.sqlite").path
+        let path = dir.appendingPathComponent("parse-cache-v9.sqlite").path
         guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else { return nil }
         sqlite3_busy_timeout(db, 750)
         guard execute("CREATE TABLE IF NOT EXISTS sessions (path TEXT PRIMARY KEY, record BLOB NOT NULL)") else { return nil }

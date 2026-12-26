@@ -14,9 +14,23 @@ struct ProgressPoint: Codable {
     let peerFloor: Int64
     let peerCeiling: Int64
     let confirmed: Bool
+    var speed: SpeedTotals?
+    var adjustedPeerFloor: Double?
+    var adjustedPeerCeiling: Double?
+
+    func equivalent(excludeCache: Bool) -> Double? {
+        guard let speed else { return Double(tokens(excludeCache: excludeCache)) }
+        return excludeCache ? speed.adjustedFresh : speed.adjustedTokens
+    }
 
     var fresh: Int64 { total - cached }
     func tokens(excludeCache: Bool) -> Int64 { excludeCache ? fresh : total }
+
+    func fastShare(excludeCache: Bool) -> Double? {
+        guard let speed, speed.unknownTokens == 0 else { return nil }
+        if !excludeCache { return speed.fastPercent }
+        return fresh > 0 ? 100 * Double(speed.fastFresh) / Double(fresh) : nil
+    }
 
     func comparable(to other: Self) -> Bool {
         guard level == other.level, abs(percent - other.percent) <= 0.5,
@@ -42,7 +56,7 @@ struct QuotaProgress: Codable {
     /// is neither a new checkpoint nor corroboration of a tentative crossing.
     static func build(readings: [(timestamp: Date, percent: Double)],
                       overlapsCopy: Bool = false, usage: ArraySlice<UsageEvent>, start: Date,
-                      shared: ArraySlice<UsageEvent>) -> Self? {
+                      shared: ArraySlice<UsageEvent>, codexPlan: String? = nil) -> Self? {
         guard let first = readings.first, let last = readings.last else { return nil }
         // Walk backwards so a transient 15 → 14 → 15 selects the recovered
         // crossing. A jump 8 → 11 does not manufacture points at 9 or 10.
@@ -63,10 +77,12 @@ struct QuotaProgress: Codable {
             var totals = UsageBucket()
             var models: [String: Int64] = [:]
             var upper = shared[...], lower = shared[...]
+            var speeds = SpeedTotals(), upperSpeeds = SpeedTotals(), lowerSpeeds = SpeedTotals()
             var high: Int64 = 0, low: Int64 = 0
             for level in crossings.keys.sorted() {
                 guard let point = crossings[level] else { continue }
                 while let event = events.first, event.timestamp <= point.time {
+                    if let codexPlan { speeds.add(event, plan: codexPlan) }
                     totals.add(event, cost: 0, savings: 0)
                     models[event.model, default: 0] += event.totalTokens
                     events = events.dropFirst()
@@ -75,17 +91,24 @@ struct QuotaProgress: Codable {
                 // Midpoints represent [midpoint−1800, midpoint+1800).
                 while let bucket = upper.first, bucket.timestamp.addingTimeInterval(-1800) <= point.time {
                     high += bucket.totalTokens
+                    if let codexPlan { upperSpeeds.add(bucket, plan: codexPlan) }
                     upper = upper.dropFirst()
                 }
                 while let bucket = lower.first, bucket.timestamp.addingTimeInterval(1800) <= point.time {
-                    if bucket.timestamp.addingTimeInterval(-1800) >= start { low += bucket.totalTokens }
+                    if bucket.timestamp.addingTimeInterval(-1800) >= start {
+                        low += bucket.totalTokens
+                        if let codexPlan { lowerSpeeds.add(bucket, plan: codexPlan) }
+                    }
                     lower = lower.dropFirst()
                 }
                 let lead = models.max { $0.value < $1.value }
                 let model = lead.flatMap { Double($0.value) >= Double(totals.totalTokens) * 0.8 ? $0.key : nil }
                 points[level] = ProgressPoint(level: level, time: point.time, percent: point.percent,
                     total: totals.totalTokens, calls: totals.calls, cached: totals.cacheRead, output: totals.output,
-                    model: model, peerFloor: low, peerCeiling: high, confirmed: last.timestamp > point.time)
+                    model: model, peerFloor: low, peerCeiling: high, confirmed: last.timestamp > point.time,
+                    speed: codexPlan == nil ? nil : speeds,
+                    adjustedPeerFloor: codexPlan == nil ? nil : lowerSpeeds.adjustedTokens,
+                    adjustedPeerCeiling: codexPlan == nil ? nil : upperSpeeds.adjustedTokens)
             }
         }
         return Self(firstPercent: first.percent, lastPercent: last.percent, lastTime: last.timestamp,
@@ -103,13 +126,14 @@ struct ProgressMatch: Identifiable {
     let references: [Reference]
     var id: Int { current.level }
 
-    private func median(_ value: (ProgressPoint) -> Double) -> Double {
-        let values = references.map { value($0.point) }.sorted()
+    private func median(_ value: (ProgressPoint) -> Double?) -> Double? {
+        let values = references.compactMap { value($0.point) }.sorted()
+        guard !values.isEmpty, values.count == references.count else { return nil }
         return (values[values.count / 2] + values[(values.count - 1) / 2]) / 2
     }
 
     func baseline(excludeCache: Bool = false) -> Double {
-        median { Double($0.tokens(excludeCache: excludeCache)) }
+        median { Double($0.tokens(excludeCache: excludeCache)) } ?? 0
     }
 
     func change(excludeCache: Bool = false) -> Double? {
@@ -118,15 +142,42 @@ struct ProgressMatch: Identifiable {
         return 100 * (Double(current.tokens(excludeCache: excludeCache)) / prior - 1)
     }
 
-    var sharedChangeUpper: Double {
-        let previousLow = median { Double($0.total) + Double($0.peerFloor) }
-        return 100 * ((Double(current.total) + Double(current.peerCeiling)) / previousLow - 1)
+    // Normalize each period before taking the median. Missing settings do
+    // not turn into Standard when reading a legacy log or hourly snapshot.
+    func adjustedBaseline(excludeCache: Bool = false) -> Double? {
+        median { $0.equivalent(excludeCache: excludeCache) }
+    }
+
+    func referenceFastShare(excludeCache: Bool) -> Double? {
+        median { $0.fastShare(excludeCache: excludeCache) }
+    }
+
+    func adjustedChange(excludeCache: Bool = false) -> Double? {
+        guard let base = adjustedBaseline(excludeCache: excludeCache), base > 0,
+              let now = current.equivalent(excludeCache: excludeCache) else { return nil }
+        return 100 * (now / base - 1)
+    }
+
+    var hasSharedCoverage: Bool {
+        current.speed == nil || (current.adjustedPeerCeiling != nil &&
+            references.allSatisfy { $0.point.adjustedPeerFloor != nil })
+    }
+
+    var adjustedSharedChangeUpper: Double? {
+        guard hasSharedCoverage, let amount = current.equivalent(excludeCache: false) else { return nil }
+        let floor = median { point in
+            point.equivalent(excludeCache: false).map { $0 + (point.adjustedPeerFloor ?? Double(point.peerFloor)) }
+        }
+        guard let previousLow = floor, previousLow > 0 else { return nil }
+        let high = amount + (current.adjustedPeerCeiling ?? Double(current.peerCeiling))
+        return 100 * (high / previousLow - 1)
     }
 
     func meetsThreshold(_ threshold: Int) -> Bool {
         guard current.confirmed, current.calls >= 5,
               references.allSatisfy({ !$0.overlapsCopy && $0.point.confirmed && $0.point.calls >= 5 }),
-              let total = change(), let fresh = change(excludeCache: true) else { return false }
+              let total = adjustedChange(), let fresh = adjustedChange(excludeCache: true),
+              let sharedChangeUpper = adjustedSharedChangeUpper else { return false }
         // Also require a decline without cache and under the least favorable
         // assignment of boundary hours. Compare unrounded counts.
         return total <= -Double(threshold) + 1e-9 && fresh <= -10 + 1e-9 &&
@@ -169,7 +220,9 @@ struct ProgressComparison {
                         guard let p = row.progress?.points[level], current.comparable(to: p) else { return nil }
                         return .init(start: row.start, point: p, overlapsCopy: row.progress?.overlapsCopy == true)
                     }
-                    if !refs.isEmpty { rows.append(.init(current: current, references: refs)) }
+                    let known = refs.filter { $0.point.equivalent(excludeCache: false) != nil }
+                    let comparable = known.isEmpty ? refs : known
+                    if !comparable.isEmpty { rows.append(.init(current: current, references: comparable)) }
                 }
             }
         } else {
@@ -196,10 +249,11 @@ struct ProgressSignal: Identifiable {
     let earlier: ProgressMatch
     let latest: ProgressMatch
     var id: String { "\(cycle.pool.rawValue)-\(cycle.period.rawValue)" }
-    var decline: String { String(format: "%.1f%%", -(latest.change() ?? 0)) }
+    var decline: String { String(format: "%.1f%%", -(latest.adjustedChange() ?? 0)) }
     var title: String { "\(cycle.pool.name) · \(cycle.period.name)额度可能缩水" }
+    var metric: String { cycle.pool == .codex ? "本机折算用量" : "本机 Token" }
     var message: String {
-        "用到 \(latest.id)% 时，本机 Token 较\(latest.references.count == 1 ? "对照轮" : "近几轮中位数")少 \(decline)。用量变化不代表官方调整限额。"
+        "用到 \(latest.id)% 时，\(metric)较\(latest.references.count == 1 ? "对照轮" : "近几轮中位数")少 \(decline)。用量变化不代表官方调整限额。"
     }
 
     static func active(in history: [QuotaCycle], threshold: Int, now: Date = Date()) -> [Self] {

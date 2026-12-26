@@ -47,6 +47,8 @@ enum SnapshotRenderer {
         let id = UserDefaults.standard.string(forKey: "syncDeviceId") ?? store.localDeviceId
         let peers = withPeers ? GistSyncService.loadCachedPeers(excludingDeviceId: id) : []
         store.loadSynchronously(simulatedPeers: peers)
+        render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
+               width: 860, height: nil, dark: false, path: "\(outDir)/quota-overview.png")
         store.page = .quotaHistory
         render(DashboardView(store: store), width: 1220, height: 820, dark: false, path: "\(outDir)/progress-light.png")
         render(DashboardView(store: store), width: 1000, height: 660, dark: true, path: "\(outDir)/progress-dark.png")
@@ -54,7 +56,7 @@ enum SnapshotRenderer {
             store.historyPool = pool
             store.historyPeriod = period
             store.selectedCycleID = store.visibleCycles.first { $0.estimatedCapacity != nil }?.id
-            let h = 650 + CGFloat(max(4, min(12, store.visibleCycles.count))) * 55
+            let h = (pool == .codex ? 1120 : 650) + CGFloat(max(4, min(12, store.visibleCycles.count))) * 55
             render(QuotaHistoryPage(store: store), width: 955, height: h, dark: dark,
                    path: "\(outDir)/quota-\(pool.rawValue).png")
         }

@@ -222,6 +222,7 @@ final class GistSyncService: @unchecked Sendable {
         struct BucketKey: Hashable {
             let hourEpoch: Int64
             let model: String
+            let speed: String?
         }
         struct BucketAcc {
             var calls = 0
@@ -239,7 +240,7 @@ final class GistSyncService: @unchecked Sendable {
 
             for ev in s.parsed.events {
                 let hEpoch = Int64(floor(ev.timestamp.timeIntervalSince1970 / 3600.0)) * 3600
-                let k = BucketKey(hourEpoch: hEpoch, model: ev.model)
+                let k = BucketKey(hourEpoch: hEpoch, model: ev.model, speed: ev.speed?.rawValue)
                 var acc = map[k] ?? BucketAcc()
                 acc.calls += max(1, ev.callCount)
                 acc.uncached += ev.uncachedInput
@@ -253,7 +254,7 @@ final class GistSyncService: @unchecked Sendable {
             }
 
             let buckets = map.keys.sorted {
-                $0.hourEpoch == $1.hourEpoch ? $0.model < $1.model : $0.hourEpoch < $1.hourEpoch
+                ($0.hourEpoch, $0.model, $0.speed ?? "") < ($1.hourEpoch, $1.model, $1.speed ?? "")
             }.map { k -> SyncedHourBucket in
                 let a = map[k]!
                 return SyncedHourBucket(
@@ -264,7 +265,7 @@ final class GistSyncService: @unchecked Sendable {
                     cacheRead: a.cRead,
                     cacheWrite: a.cWrite,
                     output: a.out,
-                    reasoning: a.rsn
+                    reasoning: a.rsn, speed: k.speed
                 )
             }
 
@@ -431,7 +432,7 @@ final class GistSyncService: @unchecked Sendable {
                     output: b.output,
                     reasoning: b.reasoning,
                     contextSize: ctx,
-                    callCount: max(1, b.calls)
+                    callCount: max(1, b.calls), speed: b.speed.flatMap(CodexSpeed.init(rawValue:))
                 )
             }
             let upd = Date(timeIntervalSince1970: s.updatedAtEpoch)

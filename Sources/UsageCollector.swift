@@ -281,6 +281,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
     }
 
     private static let needleTokenUsageRecord = Data("\"token_usage_record\"".utf8)
+    private static let needleSettings = Data("\"thread_settings_applied\"".utf8)
     private static let needleTokenCount = Data("\"token_count\"".utf8)
     private static let needleTurnContext = Data("\"turn_context\"".utf8)
     private static let needleSessionMeta = Data("\"session_meta\"".utf8)
@@ -381,6 +382,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         var turEvents: [UsageEvent] = usageRecords ? (parsed?.events ?? []) : []
         var tcEvents: [UsageEvent] = usageRecords ? [] : (parsed?.events ?? [])
         var quotaSamples = parsed?.quotaSamples ?? []
+        var speeds = seed?.checkpoint?.speedContext ?? CodexSpeedContext()
         var prevTcTotal: Int64 = seed?.checkpoint?.previousTotal ?? 0
         // A partial last line may change after the writer flushes. If the log uses
         // mtime instead of timestamps its earlier events also need re-dating.
@@ -393,6 +395,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 && lineData.range(of: Self.needleTokenUsageRecord) == nil
                 && lineData.range(of: Self.needleTokenCount) == nil
                 && lineData.range(of: Self.needleTurnContext) == nil
+                && lineData.range(of: Self.needleSettings) == nil
                 && lineData.range(of: Self.needleSessionMeta) == nil {
                 return
             }
@@ -430,7 +433,15 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 if let git = p["git"] as? [String: Any], let br = git["branch"] as? String, !br.isEmpty, gitBranch.isEmpty {
                     gitBranch = br
                 }
+            } else if otype == "event_msg", let p = payload, p["type"] as? String == "thread_settings_applied" {
+                let thread = p["thread_id"] as? String ?? sessionId
+                let fields = p["thread_settings"] as? [String: Any] ?? [:]
+                speeds.apply(fields, thread: thread, at: timestamp)
+                if thread == sessionId, let m = fields["model"] as? String, !m.isEmpty { currentModel = m }
             } else if otype == "turn_context", let p = payload {
+                if p["service_tier"] != nil {
+                    speeds.apply(p, thread: p["thread_id"] as? String ?? sessionId, at: timestamp)
+                }
                 if let m = p["model"] as? String, !m.isEmpty { currentModel = m }
                 if let c = p["cwd"] as? String, !c.isEmpty, cwd.isEmpty { cwd = c }
             } else if otype == "token_usage_record", let p = payload, let u = p["usage"] as? [String: Any] {
@@ -452,7 +463,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
                         cacheWrite: cWrite,
                         output: rawOut,
                         reasoning: reasoning,
-                        contextSize: totalIn + rawOut
+                        contextSize: totalIn + rawOut,
+                        speed: speeds.resolve(p, usage: u, session: sessionId, model: model, at: evDate)
                     ))
                 }
             } else if otype == "event_msg", let p = payload, (p["type"] as? String) == "token_count" {
@@ -482,7 +494,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
                                     cacheWrite: cWrite,
                                     output: rawOut,
                                     reasoning: reasoning,
-                                    contextSize: totalIn + rawOut
+                                    contextSize: totalIn + rawOut,
+                                    speed: speeds.resolve(p, usage: lastU, session: sessionId, model: activeModel, at: evDate)
                                 ))
                             }
                         }
@@ -521,7 +534,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
         let checkpoint = canResume ? CodexCheckpoint(prefixDigest: Data(digest.finalize()),
                                                      previousTotal: prevTcTotal,
-                                                     hasUsageRecords: !turEvents.isEmpty) : nil
+                                                     hasUsageRecords: !turEvents.isEmpty, speedContext: speeds) : nil
         let file = ParsedSessionFile(
             provider: "codex",
             sourceTag: sourceTag,

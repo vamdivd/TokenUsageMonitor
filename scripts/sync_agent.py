@@ -326,12 +326,21 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
             ctx_win, peak_ctx, last_ep = 0, 0, mtime
             tur_evs, tc_evs = [], []
             prev_tc = 0
+            settings: Dict[str, Tuple[float, str, str]] = {}
+
+            def event_speed(payload, usage, model, timestamp):
+                if "service_tier" in usage or "service_tier" in payload:
+                    return _speed(usage.get("service_tier", payload.get("service_tier")))
+                current = settings.get(str(payload.get("thread_id") or sid))
+                if not current or current[0] > timestamp or (current[1] and current[1] != model):
+                    return ""
+                return current[2]
 
             with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     need_prompt = (not first_snippet) and ("response_item" in line or "user_message" in line)
                     if not need_prompt and not any(
-                        k in line for k in ("token_usage_record", "token_count", "turn_context", "session_meta")
+                        k in line for k in ("token_usage_record", "token_count", "turn_context", "session_meta", "thread_settings_applied")
                     ):
                         continue
                     try:
@@ -358,7 +367,20 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
                         g = p.get("git")
                         if isinstance(g, dict):
                             branch = branch or str(g.get("branch") or "")
+                    elif ot == "event_msg" and isinstance(p, dict) and p.get("type") == "thread_settings_applied":
+                        fields = p.get("thread_settings")
+                        if not isinstance(fields, dict):
+                            fields = {}
+                        thread = str(p.get("thread_id") or sid)
+                        model = str(fields.get("model") or "")
+                        settings[thread] = (parse_ts_epoch(obj.get("timestamp"), 0), model, _speed(fields.get("service_tier")))
+                        if thread == sid and model:
+                            cur_mod = model
                     elif ot == "turn_context" and isinstance(p, dict):
+                        if "service_tier" in p:
+                            settings[str(p.get("thread_id") or sid)] = (
+                                parse_ts_epoch(obj.get("timestamp"), 0), str(p.get("model") or ""), _speed(p.get("service_tier"))
+                            )
                         cur_mod = str(p.get("model") or cur_mod)
                         cwd = cwd or str(p.get("cwd") or "")
                     elif ot == "token_usage_record" and isinstance(p, dict):
@@ -372,7 +394,8 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
                         tot = unc + cr + cw + out
                         if tot > 0:
                             peak_ctx = max(peak_ctx, tot)
-                            tur_evs.append((ep, str(p.get("model") or cur_mod), unc, cr, cw, out, rsn))
+                            model = str(p.get("model") or cur_mod)
+                            tur_evs.append((ep, model, unc, cr, cw, out, rsn, event_speed(p, u, model, ep)))
                     elif ot == "event_msg" and isinstance(p, dict) and p.get("type") == "token_count":
                         info = p.get("info") or {}
                         ctx_win = max(ctx_win, int(info.get("model_context_window") or 0))
@@ -390,7 +413,7 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
                             tot = unc + cr + cw + out
                             if tot > 0:
                                 peak_ctx = max(peak_ctx, tot)
-                                tc_evs.append((ep, cur_mod, unc, cr, cw, out, rsn))
+                                tc_evs.append((ep, cur_mod, unc, cr, cw, out, rsn, event_speed(p, lu, cur_mod, ep)))
                         rl = p.get("rate_limits")
                         if not isinstance(rl, dict) or str(rl.get("limit_id") or "codex").lower() != "codex":
                             continue
@@ -517,11 +540,16 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
     }
 
 
-def _rollup_hourly(evs: List[Tuple[float, str, int, int, int, int, int]]) -> List[Dict[str, Any]]:
-    acc: Dict[Tuple[int, str], List[int]] = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
-    for ep, mod, unc, cr, cw, out, rsn in evs:
+def _speed(tier: Any) -> str:
+    return {"priority": "fast", "fast": "fast", "default": "standard",
+            "standard": "standard", "ultrafast": "ultrafast"}.get(str(tier).strip().lower(), "")
+
+
+def _rollup_hourly(evs: List[Tuple]) -> List[Dict[str, Any]]:
+    acc: Dict[Tuple[int, str, str], List[int]] = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
+    for ep, mod, unc, cr, cw, out, rsn, *mode in evs:
         he = int(ep // 3600) * 3600
-        b = acc[(he, mod)]
+        b = acc[(he, mod, mode[0] if mode else "")]
         b[0] += 1
         b[1] += unc
         b[2] += cr
@@ -531,6 +559,7 @@ def _rollup_hourly(evs: List[Tuple[float, str, int, int, int, int, int]]) -> Lis
     return [
         {
             "hourEpoch": he,
+            **({"speed": speed} if speed else {}),
             "model": mod,
             "calls": v[0],
             "uncachedInput": v[1],
@@ -539,7 +568,7 @@ def _rollup_hourly(evs: List[Tuple[float, str, int, int, int, int, int]]) -> Lis
             "output": v[4],
             "reasoning": v[5],
         }
-        for (he, mod), v in sorted(acc.items())
+        for (he, mod, speed), v in sorted(acc.items())
     ]
 
 
