@@ -276,12 +276,21 @@ struct SidebarView: View {
                     Image(systemName: "gearshape")
                     Text("设置")
                     Spacer()
-                    Text("⌘,").font(.callout).foregroundStyle(muted)
+                    HStack(spacing: 3) {
+                        ForEach(["⌘", "逗号"], id: \.self) { key in
+                            Text(key).font(.system(size: 10.5, weight: .medium))
+                                .padding(.horizontal, 4).frame(height: 17)
+                                .foregroundStyle(muted)
+                                .background(ink.opacity(0.065), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
+                    .accessibilityHidden(true)
                 }
                 .padding(.horizontal, 11)
                 .frame(height: 30)
             }
             .buttonStyle(NavigationRowStyle())
+            .help("打开设置（Command + 逗号）")
         }
         .padding(12)
         .fixedSize(horizontal: false, vertical: true)

@@ -52,6 +52,7 @@ struct QuotaCycle: Identifiable, Codable {
     var rawChangePercent: Double?
     var changePercent: Double?
     var comparisonNote: String = ""
+    var progress: QuotaProgress?
 
     var id: String { "\(pool.rawValue)-\(period.rawValue)-\(reset.timeIntervalSince1970)" }
     var endedEarly: Bool { reset.timeIntervalSince(end) > 60 }
@@ -105,6 +106,7 @@ enum QuotaHistory {
     private struct Events {
         var local: [UsageEvent] = []
         var peer: [UsageEvent] = []
+        var copies: [UsageEvent] = []
     }
 
     /// Both the overview and history calibrate from the same time ranges.
@@ -223,15 +225,31 @@ enum QuotaHistory {
             $0.timestamp >= $0.reset || $0.reset.timeIntervalSince($0.timestamp) > $0.period.duration + 60
         }
         guard !readings.isEmpty else { return [] }
+        // A more complete remote copy can replace a local session in the
+        // dashboard. Preserve the precise local counters for progress and
+        // suppress alerts while overlapping copies make peer totals ambiguous.
+        func poolFor(_ provider: String, _ event: UsageEvent) -> QuotaPool {
+            provider == "codex" ? .codex : (UsageCollectorEngine.isAgyPartnerModel(event.model) ? .partner : .gemini)
+        }
         var events: [QuotaPool: Events] = [:]
+        let localKeys = Set(local.sessions.filter { $0.isLocalDevice }.map { $0.parsed.provider + ":" + $0.parsed.sessionId })
         for item in merged.sessions {
+            let copy = !item.isLocalDevice && localKeys.contains(item.parsed.provider + ":" + item.parsed.sessionId)
             for event in item.parsed.events {
-                let pool: QuotaPool = item.parsed.provider == "codex"
-                    ? .codex : (UsageCollectorEngine.isAgyPartnerModel(event.model) ? .partner : .gemini)
+                let pool = poolFor(item.parsed.provider, event)
                 if item.isLocalDevice {
                     events[pool, default: Events()].local.append(event)
                 } else {
                     events[pool, default: Events()].peer.append(event)
+                    if copy { events[pool, default: Events()].copies.append(event) }
+                }
+            }
+        }
+        var localByPool: [QuotaPool: [UsageEvent]] = [:]
+        if events.values.contains(where: { !$0.copies.isEmpty }) {
+            for session in local.sessions where session.isLocalDevice {
+                for event in session.parsed.events {
+                    localByPool[poolFor(session.parsed.provider, event), default: []].append(event)
                 }
             }
         }
@@ -239,6 +257,8 @@ enum QuotaHistory {
         for pool in QuotaPool.allCases {
             let localUsage = (events[pool]?.local ?? []).sorted { $0.timestamp < $1.timestamp }
             let peerUsage = (events[pool]?.peer ?? []).sorted { $0.timestamp < $1.timestamp }
+            let copies = (events[pool]?.copies ?? []).sorted { $0.timestamp < $1.timestamp }
+            let deviceUsage = localByPool[pool]?.sorted { $0.timestamp < $1.timestamp } ?? localUsage
             for period in QuotaPeriod.allCases {
                 let observations = readings.filter { $0.pool == pool && $0.period == period }
                     .sorted { $0.reset < $1.reset }
@@ -264,7 +284,9 @@ enum QuotaHistory {
                     let reset = group[0].reset
                     let end = i + 1 < starts.count ? min(reset, starts[i + 1]) : reset
                     guard start < end else { continue }
-                    let points = group.filter { $0.timestamp < end }.sorted { $0.timestamp < $1.timestamp }
+                    let points = group.filter { $0.timestamp < end }.sorted {
+                        ($0.timestamp, $0.percent) < ($1.timestamp, $1.percent)
+                    }
                     guard let last = points.last else { continue }
                     let plans = Set(points.map { $0.plan.lowercased() }.filter { !$0.isEmpty && $0 != "unknown" })
                     let plan = plans.count > 1 ? "混合" : plans.first?.uppercased() ?? "未知"
@@ -289,6 +311,12 @@ enum QuotaHistory {
                         outputShare: Double(sample.output) / Double(max(1, sample.tokens)),
                         hourlyEstimate: coarse != nil, estimatedCapacity: sample.capacity
                     )
+                    let shared = peerUsage[...]
+                    let lower = shared.firstAfter(start.addingTimeInterval(-1800))
+                    let upper = shared.firstAfter(end.addingTimeInterval(1800), inclusive: true)
+                    let overlapsCopy = !copies[...].between(start.addingTimeInterval(-1800), end.addingTimeInterval(1800)).isEmpty
+                    cycle.progress = QuotaProgress.build(readings: precise, overlapsCopy: overlapsCopy,
+                        usage: deviceUsage[...].between(start, end), start: start, shared: shared[lower..<upper])
                     cycle.compare(to: previous)
                     result.append(cycle)
                     previous = cycle

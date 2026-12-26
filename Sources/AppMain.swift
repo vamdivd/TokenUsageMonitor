@@ -45,8 +45,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        let info = response.notification.request.content.userInfo
+        let pool = (info["progressPool"] as? String).flatMap(QuotaPool.init(rawValue:))
+        let period = (info["progressPeriod"] as? Int).flatMap(QuotaPeriod.init(rawValue:))
+        let reset = info["progressReset"] as? Double
         Task { @MainActor in
-            UsageStore.shared.openDashboard()
+            if let pool, let period, let reset {
+                UsageStore.shared.openProgress(pool: pool, period: period,
+                    reset: Date(timeIntervalSince1970: reset), openWindow: true)
+            } else {
+                UsageStore.shared.openDashboard()
+            }
         }
         completionHandler()
     }

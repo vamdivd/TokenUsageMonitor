@@ -100,6 +100,27 @@ final class UsageStore: ObservableObject {
             if quotaNotificationsEnabled { requestNotificationPermissionIfNeeded() }
         }
     }
+    @Published var progressNotificationsEnabled: Bool {
+        didSet {
+            if liveMode {
+                UserDefaults.standard.set(progressNotificationsEnabled, forKey: "progressNotificationsEnabled")
+                if progressNotificationsEnabled { requestNotificationPermissionIfNeeded() }
+            }
+            updateProgressSignals()
+        }
+    }
+    @Published var progressThreshold: Int {
+        didSet {
+            if liveMode { UserDefaults.standard.set(progressThreshold, forKey: "progressThreshold") }
+            updateProgressSignals()
+        }
+    }
+    @Published private(set) var progressSignals: [ProgressSignal] = []
+    @Published private(set) var notificationWarning: String?
+    @Published private(set) var progressJump = 0
+    private var notifyingWindows = Set<String>()
+    private var nextNotificationAttempt: [String: Date] = [:]
+
     @Published var globalHotkeyEnabled: Bool {
         didSet {
             UserDefaults.standard.set(globalHotkeyEnabled, forKey: "globalHotkeyEnabled")
@@ -243,6 +264,10 @@ final class UsageStore: ObservableObject {
 
         hideAutomatedSessions = d.bool(forKey: "hideAutomatedSessions")
         quotaNotificationsEnabled = d.object(forKey: "quotaNotificationsEnabled") == nil ? true : d.bool(forKey: "quotaNotificationsEnabled")
+        progressNotificationsEnabled = d.object(forKey: "progressNotificationsEnabled") == nil
+            ? true : d.bool(forKey: "progressNotificationsEnabled")
+        let percent = d.integer(forKey: "progressThreshold")
+        progressThreshold = ProgressComparison.thresholds.contains(percent) ? percent : ProgressComparison.defaultThreshold
         globalHotkeyEnabled = d.object(forKey: "globalHotkeyEnabled") == nil ? true : d.bool(forKey: "globalHotkeyEnabled")
         if let rawDock = d.string(forKey: "dockVisibilityMode"), let parsedDock = DockVisibilityMode(rawValue: rawDock) {
             dockMode = parsedDock
@@ -267,7 +292,7 @@ final class UsageStore: ObservableObject {
             checkPostUpgradeToast(defaults: d)
             configureGlobalHotkeyIfLive()
             registerWindowLifecycleObservers()
-            if quotaNotificationsEnabled { requestNotificationPermissionIfNeeded() }
+            if quotaNotificationsEnabled || progressNotificationsEnabled { requestNotificationPermissionIfNeeded() }
             refresh()
             restartTimer()
             startGistTimer()
@@ -451,6 +476,7 @@ final class UsageStore: ObservableObject {
         lastMergedScan = merged
         overview = engine.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
         quotaCycles = QuotaHistory.cycles(local: raw, merged: merged)
+        updateProgressSignals()
         reaggregateSynchronously()
     }
 
@@ -481,6 +507,7 @@ final class UsageStore: ObservableObject {
                     self.reaggregate()
                 }
                 self.evaluateQuotaNotifications(ov)
+                self.updateProgressSignals()
             }
         }
     }
@@ -1267,7 +1294,72 @@ final class UsageStore: ObservableObject {
 
     private func requestNotificationPermissionIfNeeded() {
         guard canUseUserNotifications else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] _, _ in
+            Task { @MainActor in self?.checkNotificationStatus() }
+        }
+    }
+
+    func checkNotificationStatus() {
+        guard canUseUserNotifications else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let denied = settings.authorizationStatus == .denied
+            Task { @MainActor in
+                self?.notificationWarning = denied
+                    ? "macOS 通知已关闭。仍会在应用内提示，可在系统设置的“通知”中允许横幅。" : nil
+            }
+        }
+    }
+
+    func openProgress(pool: QuotaPool, period: QuotaPeriod, reset: Date, openWindow: Bool) {
+        historyPool = pool
+        historyPeriod = period
+        selectedCycleID = visibleCycles.first { abs($0.reset.timeIntervalSince(reset)) <= 60 }?.id
+            ?? "\(pool.rawValue)-\(period.rawValue)-\(reset.timeIntervalSince1970)"
+        page = .quotaHistory
+        progressJump &+= 1
+        if openWindow { openDashboard() }
+    }
+
+    private func updateProgressSignals() {
+        guard progressNotificationsEnabled, rawLocalScan?.statistics.unreadable == 0 else {
+            progressSignals = []
+            return
+        }
+        let alerts = ProgressSignal.active(in: quotaCycles, threshold: progressThreshold)
+        progressSignals = alerts
+        guard canUseUserNotifications else { return }
+        for alert in alerts {
+            let key = "quotaProgressNoticeV1." + alert.id
+            let reset = alert.cycle.reset.timeIntervalSince1970
+            let previous = UserDefaults.standard.object(forKey: key) as? Double
+            guard alert.shouldNotify(lastReset: previous),
+                  nextNotificationAttempt[key] ?? .distantPast <= Date(),
+                  notifyingWindows.insert(key).inserted else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = alert.title
+            content.body = alert.message
+            content.sound = .default
+            content.userInfo = ["progressPool": alert.cycle.pool.rawValue,
+                                "progressPeriod": alert.cycle.period.rawValue, "progressReset": reset]
+            let request = UNNotificationRequest(identifier: "\(key).\(Int(reset))", content: content, trigger: nil)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.notifyingWindows.remove(key) }
+                let center = UNUserNotificationCenter.current()
+                let status = await center.notificationSettings().authorizationStatus
+                guard status == .authorized || status == .provisional,
+                      self.progressNotificationsEnabled,
+                      self.progressSignals.contains(where: { $0.cycle.id == alert.cycle.id }) else { return }
+                do {
+                    try await center.add(request)
+                    UserDefaults.standard.set(reset, forKey: key)
+                    self.notificationWarning = nil
+                } catch {
+                    self.nextNotificationAttempt[key] = Date().addingTimeInterval(600)
+                    self.notificationWarning = "未能发送系统通知，仍会在应用内提示。"
+                }
+            }
+        }
     }
 
     private func evaluateQuotaNotifications(_ ov: DashboardSnapshot) {

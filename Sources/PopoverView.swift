@@ -142,6 +142,7 @@ struct PopoverView: View {
                 upgradedToastBanner(version)
             }
             hero
+            ProgressNotice(store: store, compact: true)
             if !groups.isEmpty {
                 VStack(spacing: 10) {
                     ForEach(groups) { group in
@@ -703,7 +704,7 @@ struct PopoverView: View {
             .foregroundStyle(Color.accentColor)
             .help("打开主窗口 (⌥⌘T)")
             Spacer()
-            iconButton("gearshape", help: "设置 (⌘,)") { store.openSettingsFrontmost() }
+            iconButton("gearshape", help: "设置（Command + 逗号）") { store.openSettingsFrontmost() }
             Button("退出") { NSApp.terminate(nil) }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)

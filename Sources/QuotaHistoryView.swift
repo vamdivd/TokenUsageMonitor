@@ -16,6 +16,11 @@ struct QuotaHistoryPage: View {
                     filters
                         .id("history-top")
                     if !rows.isEmpty {
+                        let cycle = rows[index]
+                        ProgressComparisonCard(report: ProgressComparison(cycle: cycle, history: rows),
+                                               signal: store.progressSignals.first { $0.cycle.id == cycle.id },
+                                               threshold: store.progressThreshold)
+                            .id(cycle.id)
                         detail(rows, index: index)
                         history(rows, selected: rows[index]) {
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
@@ -48,6 +53,9 @@ struct QuotaHistoryPage: View {
                 .padding(22)
             }
             .background(Palette.canvas)
+            .onChange(of: store.progressJump) { _, _ in
+                reader.scrollTo("history-top", anchor: .top)
+            }
         }
     }
 

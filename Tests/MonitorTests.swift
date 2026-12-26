@@ -367,6 +367,7 @@ import SQLite3
         guard NSHomeDirectory().contains("TokenUsageTests."),
               UsageCollectorEngine.codexHome == NSHomeDirectory() + "/custom-codex" else { fatalError("Run scripts/test.sh") }
         try checkCycles()
+        try checkProgress()
         checkAggregation()
         try checkFiles()
         try checkIncrementalScan()

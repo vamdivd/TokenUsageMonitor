@@ -32,7 +32,7 @@ struct SettingsView: View {
             case .data: data
             }
         }
-        .frame(width: 550, height: min(510, (NSScreen.main?.visibleFrame.height ?? 800) - 100))
+        .frame(width: 550, height: min(660, (NSScreen.main?.visibleFrame.height ?? 800) - 100))
         .environment(\.locale, Locale(identifier: "zh_CN"))
     }
 
@@ -57,6 +57,28 @@ struct SettingsView: View {
                 ))
                 .toggleStyle(.switch)
             }
+
+            Section {
+                Toggle("同进度用量下降提醒", isOn: $store.progressNotificationsEnabled)
+                    .toggleStyle(.switch)
+                Picker("下降幅度", selection: $store.progressThreshold) {
+                    ForEach(ProgressComparison.thresholds, id: \.self) { value in
+                        Text("至少 " + String(value) + "%").tag(value)
+                    }
+                }
+                .disabled(!store.progressNotificationsEnabled)
+            } header: {
+                Text("额度变化")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("对照前 3 轮的可比记录。两个进度点都明显下降且通过复核时，每个额度窗口每轮最多通知一次。")
+                    if let warning = store.notificationWarning, store.progressNotificationsEnabled {
+                        Text(warning).foregroundStyle(Palette.decrease)
+                    }
+                }
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+            .onAppear { store.checkNotificationStatus() }
 
             Section("导航") {
                 LabeledContent("切换页面", value: "⌘1 至 ⌘5")

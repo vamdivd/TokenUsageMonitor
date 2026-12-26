@@ -48,11 +48,13 @@ enum SnapshotRenderer {
         let peers = withPeers ? GistSyncService.loadCachedPeers(excludingDeviceId: id) : []
         store.loadSynchronously(simulatedPeers: peers)
         store.page = .quotaHistory
+        render(DashboardView(store: store), width: 1220, height: 820, dark: false, path: "\(outDir)/progress-light.png")
+        render(DashboardView(store: store), width: 1000, height: 660, dark: true, path: "\(outDir)/progress-dark.png")
         for (pool, period, dark) in [(QuotaPool.codex, QuotaPeriod.weekly, false), (.gemini, .fiveHours, true)] {
             store.historyPool = pool
             store.historyPeriod = period
             store.selectedCycleID = store.visibleCycles.first { $0.estimatedCapacity != nil }?.id
-            let h = 460 + CGFloat(max(4, min(12, store.visibleCycles.count))) * 55
+            let h = 650 + CGFloat(max(4, min(12, store.visibleCycles.count))) * 55
             render(QuotaHistoryPage(store: store), width: 955, height: h, dark: dark,
                    path: "\(outDir)/quota-\(pool.rawValue).png")
         }
@@ -100,6 +102,12 @@ enum SnapshotRenderer {
         store.page = .quotaHistory
         render(DashboardView(store: store), width: 1000, height: 660, dark: false, path: "\(outDir)/history-small.png")
         render(DashboardView(store: store), width: 1220, height: 820, dark: true, path: "\(outDir)/history-dark.png")
+        if let cycle = store.visibleCycles.first {
+            render(ProgressComparisonCard(report: ProgressComparison(cycle: cycle, history: store.visibleCycles),
+                        signal: store.progressSignals.first { $0.cycle.id == cycle.id }, threshold: store.progressThreshold,
+                        excludeCache: true, all: true, details: true).padding(22).background(Palette.canvas),
+                   width: 725, height: nil, dark: false, path: "\(outDir)/progress-detail.png")
+        }
         store.historyPeriod = .fiveHours
         render(DashboardView(store: store), width: 1220, height: 820, dark: false, path: "\(outDir)/history-hours.png")
         store.historyPeriod = .weekly

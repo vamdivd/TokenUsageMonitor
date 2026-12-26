@@ -50,6 +50,7 @@ struct CurrentQuotas: View {
                 }
                 .buttonStyle(.link)
             }
+            ProgressNotice(store: store)
             if groups.isEmpty {
                 Label("暂未收到额度读数。使用 Codex 或启动 Antigravity 后，这里会显示可用窗口。", systemImage: "clock")
                     .font(.callout).foregroundStyle(.secondary)
