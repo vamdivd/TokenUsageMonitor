@@ -162,8 +162,7 @@ struct CurrentQuotas: View {
                 .frame(height: 76)
             }
             .buttonStyle(NavigationRowStyle())
-            .help((cycle.map { "最后采样 \(Formatters.dateTimeShort.string(from: $0.lastObserved))\n" } ?? "") +
-                  (recorded ? "已记录 \(Formatters.integer(Int(amount))) Token\n" : "") +
+            .help((recorded ? "已记录 \(Formatters.integer(Int(amount))) Token\n" : "") +
                   (reset.map { "重置时间 \($0)\n" } ?? "") +
                   (cycle.map { $0.comparisonNote + "\n" } ?? "") + "查看\(pool.name)额度历史")
             .accessibilityLabel("\(pool.name)，\(w.limitTitle)，已用 \(Formatters.percent(used))，" +
@@ -213,11 +212,8 @@ struct CurrentQuotas: View {
             if let capacity = cycle?.comparisonCapacity {
                 LabeledContent(cycle?.pool == .codex ? "折算满额估算" : "满额估算", value: "≈\(Formatters.tokens(capacity))")
             }
-            if let cycle {
-                if let change = cycle.changePercent {
-                    LabeledContent("满额较上轮", value: String(format: "%+.1f%%", change))
-                }
-                LabeledContent("最后采样", value: Formatters.dateTimeShort.string(from: cycle.lastObserved))
+            if let change = cycle?.changePercent {
+                LabeledContent("满额较上轮", value: String(format: "%+.1f%%", change))
             }
             if let reset { LabeledContent("重置时间", value: reset) }
         }
@@ -248,13 +244,10 @@ struct QuotaWaitingRow: View {
         Button {
             store.showQuota(pool, window: item.value, openWindow: compact)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                Label(title, systemImage: "clock")
-                    .font(.callout.weight(.medium))
-                Text("上次读数 " + item.lastRead).font(.caption).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 6).padding(.vertical, compact ? 3 : 12)
+            Label(title, systemImage: "clock")
+                .font(.callout.weight(.medium))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6).padding(.vertical, compact ? 3 : 12)
         }
         .buttonStyle(NavigationRowStyle())
         .help("查看\(pool.name)额度历史")

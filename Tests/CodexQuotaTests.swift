@@ -27,6 +27,17 @@ extension MonitorTests {
         let legacy = QuotaGroup(pool: .codex, rate: previous, primary: nil, secondary: nil)
         expect(legacy.periods == [.weekly] && legacy.windows.map(\.id) == [10080],
                "legacy Pro logs cannot revive a current 5h slot")
+        let initialTime = Date(timeIntervalSince1970: Double(end - 86400))
+        let oldRead = QuotaDial(group: legacy, now: initialTime).weekly
+        let later = QuotaDial(group: legacy, now: initialTime.addingTimeInterval(3600)).weekly
+        expect(oldRead?.countdown == "1d 0h" && later?.countdown == "23h 0m" &&
+               oldRead?.label == later?.label && oldRead?.observedAt == later?.observedAt,
+               "clock moves without a new quota reading, remaining allowance does not")
+        let changedReset = try decode(body.replacingOccurrences(of: "\(end)", with: "\(end - 36000)"))
+        let updated = CodexQuotaCache.latest(log: previous, poll: changedReset, now: now)!
+        let adjusted = QuotaGroup(pool: .codex, rate: updated, primary: nil, secondary: nil)
+        expect(QuotaDial(group: adjusted, now: initialTime.addingTimeInterval(3600)).weekly?.countdown == "13h 0m",
+               "a new reset timestamp immediately replaces the old countdown")
         expect(QuotaStatus.prioritized(groups: [legacy], traces: [:], now: now).map(\.id.period) == [.weekly],
                "no 5h pace, menu or user notifications on Pro")
         let google = QuotaGroup(pool: .gemini, rate: previous, primary: nil, secondary: nil)

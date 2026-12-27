@@ -13,9 +13,9 @@ struct QuotaInspection: View {
                 Dot(color: tint, size: 8)
                 Text(status.id.name).font(.headline)
                 Spacer()
-                Text(value.age == .fresh ? "最后读数" : "上次读数")
-                    .foregroundStyle(.secondary)
-                Text(value.stamp).fontWeight(.medium)
+                if value.reset != nil {
+                    Text("\(value.countdown) 后重置").foregroundStyle(.secondary)
+                }
             }
             if let time = value.timeFraction, let pace = value.paceText {
                 HStack {
@@ -84,9 +84,6 @@ struct QuotaTrendView: View {
                     Dot(color: tint, size: 6)
                     Text((status.reading.age == .fresh ? "剩余 " : "上次余 ") + status.reading.label)
                         .font(.callout.bold()).foregroundStyle(tint)
-                    if status.atReset == nil, status.reading.age == .fresh {
-                        Text(Formatters.timeOnly.string(from: status.reading.observedAt))
-                    }
                     Spacer(minLength: 1)
                     sampleLine(.secondary, dash: [4, 3])
                     Text("匀速")
@@ -169,7 +166,7 @@ struct QuotaTrendView: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(slot.name)，实测 \(status.points.count) 个点，最后读数 \(status.reading.stamp)，剩余 \(status.reading.label)")
+        .accessibilityLabel("\(slot.name)，实测 \(status.points.count) 个点，剩余 \(status.reading.label)")
     }
 
     private func plot(_ status: QuotaStatus, start: Date, reset: Date, highlight: QuotaTrace.Point?) -> some View {

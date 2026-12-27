@@ -244,48 +244,39 @@ struct QuotaDialView: View {
         let tint = colors.color(dial.id, value)
         let reset = value?.reset.map { Formatters.dateTimeShort.string(from: $0) }
         let status = reset.map { "重置时间 \($0)" } ?? (value?.countdown == "待用" ? "满额待用" : "重置时间未知")
-        let summary = value.map {
-            $0.age == .expired ? "上轮已结束，上次读数 \($0.stamp)" : "剩余 \($0.label)，\(status)，读数时间 \($0.stamp)"
+        let summary = value.map { reading in
+            if reading.age == .expired { return "上轮已结束" }
+            return (reading.age == .stale ? "上次剩余 " : "剩余 ") + reading.label + "，" + status
         } ?? "暂无额度读数"
+        let single = dial.group.weeklyOnly
         return Button {
             if let value { open(value.window) }
         } label: {
-            VStack(spacing: horizontal ? 4 : 0) {
-                HStack(spacing: 4) {
-                    Text(period.tag)
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .frame(width: 30, height: 19)
-                        .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .circular))
-                        .overlay(RoundedRectangle(cornerRadius: 9, style: .circular).strokeBorder(.primary.opacity(0.16), lineWidth: 0.65))
+            HStack(spacing: 4) {
+                Text(period.tag)
+                    .font(.system(size: single ? 14 : 13, weight: .semibold, design: .rounded))
+                    .frame(width: single ? 32 : 30, height: single ? 21 : 19)
+                    .background(.primary.opacity(0.08), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 0.65))
+                VStack(spacing: 0) {
+                    if value?.age == .stale {
+                        Text("上次").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+                    }
                     Text(value?.label ?? "—")
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .font(.system(size: single ? 17 : (value?.age == .stale ? 12 : 15),
+                                      weight: .bold, design: .rounded))
                         .foregroundStyle(tint)
-                        .frame(width: 43)
-                    Rectangle().fill(.primary.opacity(0.13)).frame(width: 1, height: 13)
-                    let showTime = !dial.group.weeklyOnly && value?.age == .stale
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(value?.countdown ?? "暂无读数")
-                            .font(.system(size: showTime ? 12 : 14, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.primary.opacity(0.8))
-                        if showTime, let value {
-                            Text("上次 " + Formatters.timeOnly.string(from: value.observedAt))
-                                .font(.system(size: 9)).foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(width: 56, alignment: .leading)
+                }
+                .frame(width: single ? 48 : 43)
+                Rectangle().fill(.primary.opacity(0.13)).frame(width: 1, height: single ? 16 : 13)
+                Text(value?.countdown ?? "暂无读数")
+                    .font(.system(size: single ? 15 : 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary.opacity(0.8))
+                    .frame(width: single ? 60 : 56, alignment: .leading)
                     .padding(.leading, 2)
-                }
-                .frame(maxWidth: .infinity).frame(height: 25)
-                if dial.group.weeklyOnly, let value {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock")
-                        Text((value.age == .fresh ? "读数 " : "上次读数 ") + value.stamp)
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary).frame(height: 25)
-                }
             }
             .monospacedDigit().lineLimit(1).minimumScaleFactor(0.72)
+            .frame(maxWidth: .infinity).frame(height: single ? (horizontal ? 54 : 50) : 25)
             .opacity(value == nil ? 0.54 : 1)
         }
         .buttonStyle(NavigationRowStyle())

@@ -14,7 +14,6 @@ extension QuotaGroup.Window {
     func age(at now: Date = Date()) -> ReadingAge {
         ReadingAge(window: value, observedAt: observedAt, now: now)
     }
-    var lastRead: String { Formatters.dateTimeShort.string(from: observedAt) }
 }
 
 extension QuotaPeriod {
@@ -49,7 +48,6 @@ struct QuotaDial: Identifiable {
             if delta == 0 { return "消耗与匀速基本一致" }
             return "比匀速\(lead > 0 ? "多" : "少")用了 \(delta) 个百分点"
         }
-        var stamp: String { Formatters.dateTimeShort.string(from: observedAt) }
         var label: String {
             guard age != .expired else { return "—" }
             if remaining > 0 && remaining < 1 { return "<1%" }

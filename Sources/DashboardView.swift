@@ -270,7 +270,7 @@ struct SidebarView: View {
                                     }
                                 }
                                 .buttonStyle(NavigationRowStyle())
-                                .help("最后读数 \(item.lastRead) · 查看额度历史")
+                                .help("查看\(group.pool.name)额度历史")
                             }
                         }
                     }

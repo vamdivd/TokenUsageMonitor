@@ -236,10 +236,14 @@ struct PopoverView: View {
             }
             Spacer(minLength: 0)
             if let overview = store.overview {
-                Text(Formatters.timeOnly.string(from: overview.generatedAt) + " 扫描")
-                    .font(.caption).foregroundStyle(.secondary)
+                let showScan = usage || store.quotaGroups.isEmpty
+                if showScan {
+                    Text(Formatters.timeOnly.string(from: overview.generatedAt) + " 扫描")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if overview.devices.count > 1 {
-                    Text("· \(overview.devices.count) 台设备").font(.caption).foregroundStyle(.secondary)
+                    Text((showScan ? "· " : "") + "\(overview.devices.count) 台设备")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             iconButton("arrow.clockwise", help: "刷新用量") { store.refreshAndSync() }
@@ -390,7 +394,6 @@ struct PopoverView: View {
         let color = Palette.quota(pct, base: pool.tint)
         let displayTotal = total > 0 && !window.isIdleFull()
         let full = displayTotal ? "已记录 \(Formatters.integer(Int(total))) Token" : "暂无用量记录"
-        let sampled = cycle.map { "\n最后采样 \(Formatters.dateTimeShort.string(from: $0.lastObserved))" } ?? ""
         let remaining = qe?.remainingEstimatedTokens.map { "\n预计剩余 \(Formatters.tokens($0)) Token" } ?? ""
         return Button {
             store.showQuota(pool, window: window, openWindow: true)
@@ -421,7 +424,7 @@ struct PopoverView: View {
         }
         .buttonStyle(NavigationRowStyle())
         .padding(.horizontal, -5)
-        .help("\(full)\(sampled)\(remaining)\n\(resetLine(window)) · 查看额度历史")
+        .help("\(full)\(remaining)\n\(resetLine(window)) · 查看额度历史")
         .accessibilityLabel("\(pool.name)，\(window.limitTitle)，\(full)，已用 \(Formatters.percent(pct))，\(window.shortCountdownText())")
     }
 

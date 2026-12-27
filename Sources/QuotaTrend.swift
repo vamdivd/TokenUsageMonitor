@@ -159,7 +159,7 @@ struct QuotaStatus: Identifiable {
 
     var outcome: String {
         if reading.age == .expired { return "上轮已结束，暂无本轮读数" }
-        if reading.age == .stale { return "上次 " + reading.stamp + " · 暂停预测" }
+        if reading.age == .stale { return "暂无新读数，已暂停预测" }
         if reading.remaining == 0 { return "额度已用完" }
         if reading.reset == nil { return reading.remaining == 100 ? "满额待用" : "重置时间未知" }
         if let exhaust { return "预计 " + Formatters.dateTimeShort.string(from: exhaust) + " 用完" }
