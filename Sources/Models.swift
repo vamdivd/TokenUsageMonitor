@@ -35,12 +35,52 @@ enum DaysWindow: Int, CaseIterable, Identifiable {
     }
 }
 
-/// Local to this Mac. Existing installations keep their previous behavior until changed.
+/// Only a user edit advances this clock. Receiving a setting or exporting a snapshot never does.
+struct PartnerQuotaChange: Codable, Equatable {
+    var schemaVersion = 1
+    let enabled: Bool
+    let changedAtMillis: Int64
+
+    static func latest(_ a: Self?, _ b: Self?) -> Self? {
+        guard let a else { return b }
+        guard let b else { return a }
+        // Concurrent edits at the same millisecond converge to off on both Macs.
+        if a.changedAtMillis == b.changedAtMillis { return a.enabled ? b : a }
+        return a.changedAtMillis > b.changedAtMillis ? a : b
+    }
+
+    static func edit(_ enabled: Bool, after previous: Self?, now: Date = Date()) -> Self {
+        let time = Int64(now.timeIntervalSince1970 * 1000)
+        return Self(enabled: enabled, changedAtMillis: max(time, (previous?.changedAtMillis ?? 0) + 1))
+    }
+}
+
 enum PartnerQuotaPreference {
     static let key = "monitorAntigravityPartnerQuota"
     static var enabled: Bool {
         get { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+
+    static func change(for ledger: String, defaults: UserDefaults = .standard) -> PartnerQuotaChange? {
+        if let bound = defaults.string(forKey: key + ".ledger") {
+            guard bound == ledger, let time = defaults.object(forKey: key + ".millis") as? NSNumber else { return nil }
+            return PartnerQuotaChange(enabled: defaults.bool(forKey: key), changedAtMillis: time.int64Value)
+        }
+        // v1.12.1 had no edit date. A legacy opt-out seeds an empty ledger, while
+        // the default on must never undo a choice made on another Mac.
+        guard defaults.object(forKey: key) as? Bool == false else { return nil }
+        return PartnerQuotaChange(enabled: false, changedAtMillis: 0)
+    }
+
+    static func hasChecked(_ ledger: String, defaults: UserDefaults = .standard) -> Bool {
+        defaults.string(forKey: key + ".ledger") == ledger
+    }
+
+    static func save(_ change: PartnerQuotaChange?, for ledger: String, defaults: UserDefaults = .standard) {
+        if let change { defaults.set(change.enabled, forKey: key) }
+        defaults.set(ledger, forKey: key + ".ledger")
+        defaults.set(change?.changedAtMillis, forKey: key + ".millis")
     }
 }
 

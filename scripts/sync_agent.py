@@ -30,6 +30,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 FILE_PREFIX = "token-usage-device-"
+PARTNER_PREFERENCE_FILE = "03-antigravity-partner-quota.json"
 GIST_MARKER = "Token Usage Monitor"
 TOKEN_NEW_URL = "https://github.com/settings/tokens/new?description=TokenUsageMonitor%20Sync&scopes=gist"
 SCHEMA_VERSION = 1
@@ -622,7 +623,11 @@ def _needs_upload(local: Dict[str, Any], remote_file: Dict[str, Any]) -> bool:
 
 def sync_to_gist(token: str, gist_id: str, snapshot: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
     fname = f"{FILE_PREFIX}{snapshot['deviceId']}.json"
-    content = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+    include_partner = True
+
+    def snapshot_file():
+        return {"content": json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))}
+
     headers = {
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {token}",
@@ -642,7 +647,7 @@ def sync_to_gist(token: str, gist_id: str, snapshot: Dict[str, Any]) -> Tuple[st
                 "00-README.md": {
                     "content": "# Token Usage Monitor Sync Gist\nDesensitized per-device token metrics only.\n"
                 },
-                fname: {"content": content},
+                fname: snapshot_file(),
             },
         }
     else:
@@ -655,8 +660,21 @@ def sync_to_gist(token: str, gist_id: str, snapshot: Dict[str, Any]) -> Tuple[st
         if (meta.get("public") is not False or "Private App Release Channel" in (meta.get("description") or "")
                 or "00-RELEASE.md" in files):
             raise ValueError("无法确认这是私密同步账本，已停止上传")
+        # The Mac app owns this setting. Agents only filter the shared quota,
+        # never the Claude / GPT usage buckets or the settings file itself.
+        if PARTNER_PREFERENCE_FILE in files:
+            entry = files[PARTNER_PREFERENCE_FILE]
+            change = json.loads(entry["content"])
+            if (entry.get("truncated") or change.get("schemaVersion") != 1
+                    or type(change.get("enabled")) is not bool
+                    or type(change.get("changedAtMillis")) is not int
+                    or not 0 <= change["changedAtMillis"] <= 253_402_300_799_999):
+                raise ValueError("无法读取 Claude & GPT 额度开关，已停止上传")
+            include_partner = change["enabled"]
+            if not include_partner:
+                snapshot = {k: v for k, v in snapshot.items() if k != "agyPartnerRateLimit"}
         method = "PATCH" if _needs_upload(snapshot, files.get(fname) or {}) else "GET"
-        payload = {"files": {fname: {"content": content}}}
+        payload = {"files": {fname: snapshot_file()}}
 
     if method == "GET":
         resp_obj = meta
@@ -682,6 +700,8 @@ def sync_to_gist(token: str, gist_id: str, snapshot: Dict[str, Any]) -> Tuple[st
             if not isinstance(peer, dict) or not peer.get("deviceId"):
                 raise ValueError("其他设备的快照格式无效")
             if peer["deviceId"] != snapshot["deviceId"]:
+                if not include_partner:
+                    peer.pop("agyPartnerRateLimit", None)
                 peers.append(peer)
     return (final_id, peers)
 

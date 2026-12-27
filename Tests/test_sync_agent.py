@@ -106,6 +106,30 @@ class SyncTests(unittest.TestCase):
                 agent.sync_to_gist("fake", "abc", dict(local, **change))
                 self.assertEqual(urlopen.call_args[0][0].get_method(), "PATCH")
 
+    def test_shared_quota_preference_filters_only_partner_readings(self):
+        snap = agent.collect_device_snapshot("dev", "test", query_daemon=False)
+        snap.update(agyPartnerRateLimit={"usedPercent": 90}, agyRateLimit={"usedPercent": 25},
+                    sessions=[{"provider": "antigravity", "sessionId": "1", "model": "claude"}])
+        files = {"token-usage-device-peer.json": {"content": json.dumps(dict(snap, deviceId="peer"))}}
+        remote = {"id": "abc", "public": False, "files": files}
+        for enabled in (False, True):
+            files[agent.PARTNER_PREFERENCE_FILE] = {"content": json.dumps(
+                dict(schemaVersion=1, enabled=enabled, changedAtMillis=123))}
+            with patch("urllib.request.urlopen", side_effect=[response(remote), response(remote)]) as http:
+                _, peers = agent.sync_to_gist("fake", "abc", snap)
+                edits = json.loads(http.call_args[0][0].data)["files"]
+                self.assertEqual(list(edits), ["token-usage-device-dev.json"])
+                outgoing = json.loads(edits["token-usage-device-dev.json"]["content"])
+                for row in (outgoing, peers[0]):
+                    self.assertEqual("agyPartnerRateLimit" in row, enabled)
+                    self.assertEqual(row["agyRateLimit"], snap["agyRateLimit"])
+                    self.assertEqual(row["sessions"], snap["sessions"])
+        files[agent.PARTNER_PREFERENCE_FILE]["truncated"] = True
+        with patch("urllib.request.urlopen", return_value=response(remote)) as http:
+            with self.assertRaises(ValueError):
+                agent.sync_to_gist("fake", "abc", snap)
+            self.assertEqual(http.call_count, 1)
+
     def test_discover_filters_public_and_update_channels(self):
         data = [{"id": "abc", "description": agent.GIST_MARKER, "public": True},
                 {"id": "123", "description": agent.GIST_MARKER + " · Private App Release Channel", "public": False},

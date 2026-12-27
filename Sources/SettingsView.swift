@@ -47,12 +47,13 @@ struct SettingsView: View {
                 }
             }
             Section {
-                Toggle("监控 Claude & GPT 共享额度", isOn: $store.monitorPartnerQuota)
+                Toggle("监控 Claude & GPT 共享额度", isOn: Binding(
+                    get: { store.monitorPartnerQuota }, set: store.setPartnerMonitoring))
                     .toggleStyle(.switch)
             } header: {
                 Text("Antigravity")
             } footer: {
-                Text("仅在这台 Mac 生效。关闭后停止采集和提醒，保留历史记录。Gemini 额度和各模型的 Token 统计不受影响。")
+                Text("此开关随多机同步共享。关闭后停止监控和提醒，保留历史记录。Gemini 额度和各模型的 Token 统计不受影响。")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
 
@@ -207,7 +208,7 @@ struct SettingsView: View {
         } header: {
             Text("多机同步")
         } footer: {
-            Text("在 GitHub 生成仅含 gist 权限的 Token，复制后返回此窗口完成连接。在其他设备使用同一账号即可配对。同步内容包含小时统计、额度读数、设备名、项目路径、分支和脱敏标题。标题可能取自首条消息。")
+            Text("在 GitHub 生成仅含 gist 权限的 Token，复制后返回此窗口完成连接。在其他设备使用同一账号即可配对。同步内容包含小时统计、额度读数、Claude & GPT 额度开关、设备名、项目路径、分支和脱敏标题。标题可能取自首条消息。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

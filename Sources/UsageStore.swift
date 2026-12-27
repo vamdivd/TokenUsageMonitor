@@ -18,10 +18,9 @@ final class UsageStore: ObservableObject {
     @Published private(set) var quotaTraces: [QuotaSlot: QuotaTrace] = [:]
     @Published var selectedTrend: QuotaSlot?
 
-    @Published var monitorPartnerQuota = PartnerQuotaPreference.enabled {
+    @Published private(set) var monitorPartnerQuota = PartnerQuotaPreference.enabled {
         didSet {
             guard monitorPartnerQuota != oldValue else { return }
-            if liveMode { PartnerQuotaPreference.enabled = monitorPartnerQuota }
             engine.monitorPartnerQuota = monitorPartnerQuota
             quotaPreferenceRevision &+= 1
             mergeRevision &+= 1
@@ -39,6 +38,33 @@ final class UsageStore: ObservableObject {
             }
             if liveMode { refresh() }
         }
+    }
+
+    func setPartnerMonitoring(_ enabled: Bool) {
+        guard enabled != monitorPartnerQuota else { return }
+        if liveMode {
+            if gistId.isEmpty {
+                PartnerQuotaPreference.enabled = enabled
+            } else {
+                let edit = PartnerQuotaChange.edit(enabled, after: PartnerQuotaPreference.change(for: gistId))
+                PartnerQuotaPreference.save(edit, for: gistId)
+            }
+        }
+        monitorPartnerQuota = enabled
+        if liveMode && gistSyncEnabled && isGitHubConnected {
+            if isSyncingGist { pendingSync = true }
+            else { syncGistNow(silent: true) }
+        }
+    }
+
+    private func applyPartnerChange(_ change: PartnerQuotaChange?, revision: Int) {
+        // A switch flipped during this request is already queued for a new sync.
+        guard revision == quotaPreferenceRevision else {
+            pendingSync = true
+            return
+        }
+        PartnerQuotaPreference.save(change, for: gistId)
+        if let change { monitorPartnerQuota = change.enabled }
     }
 
     var monitoredPools: [QuotaPool] {
@@ -213,6 +239,7 @@ final class UsageStore: ObservableObject {
     @Published var gistSyncEnabled: Bool {
         didSet {
             UserDefaults.standard.set(gistSyncEnabled, forKey: "gistSyncEnabled")
+            if !gistSyncEnabled { resumeLocalMonitoringIfNeeded() }
             rebuildMergedScanAndAggregate()
             if gistSyncEnabled {
                 triggerAutoGistSyncIfNeeded(force: true)
@@ -349,6 +376,12 @@ final class UsageStore: ObservableObject {
         self.syncedPeerCount = loadedPeers.count
 
         if autoStart {
+            if gistSyncEnabled && isGitHubConnected {
+                // An upgraded Mac must not collect or notify for a default-on pool
+                // while it is waiting to learn the existing ledger's preference.
+                if !PartnerQuotaPreference.hasChecked(gistId) { engine.monitorPartnerQuota = false }
+                pendingSync = true
+            }
             checkPostUpgradeToast(defaults: d)
             configureGlobalHotkeyIfLive()
             registerWindowLifecycleObservers()
@@ -359,11 +392,6 @@ final class UsageStore: ObservableObject {
             startAgyCliQuotaTimer()
             registerAppActivationObserver()
             registerSleepWakeObservers()
-            if gistSyncEnabled && !gistId.isEmpty && !githubToken.isEmpty {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                    self?.syncGistNow(silent: true)
-                }
-            }
         }
     }
 
@@ -523,10 +551,7 @@ final class UsageStore: ObservableObject {
                 }
                 self.rawLocalScan = raw
                 self.rebuildMergedScanAndAggregate()
-                if self.pendingSync {
-                    self.pendingSync = false
-                    if self.gistSyncEnabled { self.syncGistNow(silent: true) }
-                }
+                self.runPendingSync()
             }
         }
     }
@@ -1027,8 +1052,10 @@ final class UsageStore: ObservableObject {
         let preferredGid = gistId
 
         Task {
+            defer { finishGistSync() }
             do {
                 let localSnap = await localSnapshotForSync()
+                let revision = quotaPreferenceRevision
                 let result = try await GistSyncService.connectAndAutoSetup(
                     token: tok,
                     preferredGistId: preferredGid,
@@ -1037,6 +1064,7 @@ final class UsageStore: ObservableObject {
                 self.githubToken = tok
                 self.githubUsername = result.username
                 self.gistId = result.gistId
+                self.applyPartnerChange(result.partnerChange, revision: revision)
                 self.cachedPeers = result.peers
                 self.syncedPeerCount = result.peers.count
                 self.gistSyncEnabled = true
@@ -1057,7 +1085,6 @@ final class UsageStore: ObservableObject {
                 self.gistStatusIsError = true
                 self.gistStatusText = error.localizedDescription
             }
-            self.isSyncingGist = false
         }
     }
 
@@ -1099,10 +1126,15 @@ final class UsageStore: ObservableObject {
         gistStatusText = "正在创建私密 Gist 并上传本机快照…"
 
         Task {
+            defer { finishGistSync() }
             do {
                 let localSnap = await localSnapshotForSync()
-                let newId = try await GistSyncService.createSecretGist(token: tok, localSnapshot: localSnap)
+                let revision = quotaPreferenceRevision
+                let change = PartnerQuotaPreference.change(for: gistId)
+                let newId = try await GistSyncService.createSecretGist(token: tok, localSnapshot: localSnap,
+                                                                      partnerChange: change)
                 self.gistId = newId
+                self.applyPartnerChange(change, revision: revision)
                 self.gistSyncEnabled = true
                 let now = Date()
                 self.lastGistSyncDate = now
@@ -1113,7 +1145,27 @@ final class UsageStore: ObservableObject {
                 self.gistStatusIsError = true
                 self.gistStatusText = error.localizedDescription
             }
-            self.isSyncingGist = false
+        }
+    }
+
+    private func runPendingSync() {
+        guard pendingSync, !isRefreshing, !isSyncingGist else { return }
+        pendingSync = false
+        if gistSyncEnabled && isGitHubConnected { syncGistNow(silent: true) }
+    }
+
+    private func finishGistSync() {
+        isSyncingGist = false
+        resumeLocalMonitoringIfNeeded()
+        runPendingSync()
+    }
+
+    private func resumeLocalMonitoringIfNeeded() {
+        // An empty ledger or a failed initial sync should leave local monitoring usable.
+        if engine.monitorPartnerQuota != monitorPartnerQuota {
+            engine.monitorPartnerQuota = monitorPartnerQuota
+            quotaPreferenceRevision &+= 1
+            refresh()
         }
     }
 
@@ -1146,10 +1198,16 @@ final class UsageStore: ObservableObject {
             gistStatusText = "正在与 GitHub Gist 同步…"
         }
 
+        let syncWasEnabled = gistSyncEnabled
         Task {
+            defer { finishGistSync() }
             do {
                 let localSnap = await localSnapshotForSync()
-                let res = try await GistSyncService.syncWithGistAndReadManifest(token: tok, gistId: gid, localSnapshot: localSnap)
+                let revision = quotaPreferenceRevision
+                let res = try await GistSyncService.syncWithGistAndReadManifest(token: tok, gistId: gid,
+                    localSnapshot: localSnap, partnerChange: PartnerQuotaPreference.change(for: gid))
+                guard self.gistId == gid, self.githubToken == tok, !syncWasEnabled || self.gistSyncEnabled else { return }
+                self.applyPartnerChange(res.partnerChange, revision: revision)
                 let peers = res.peers
                 self.cachedPeers = peers
                 self.syncedPeerCount = peers.count
@@ -1176,7 +1234,6 @@ final class UsageStore: ObservableObject {
                 self.gistStatusIsError = true
                 self.gistStatusText = error.localizedDescription
             }
-            self.isSyncingGist = false
         }
     }
 

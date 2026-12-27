@@ -381,6 +381,100 @@ import SQLite3
         expect(StubProtocol.patches == 4, "changed quota sent immediately")
     }
 
+    static func checkPartnerSync() async throws {
+        let suite = "TokenUsageTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ledger = "abc"
+        func localChoice() -> PartnerQuotaChange? {
+            PartnerQuotaPreference.change(for: ledger, defaults: defaults)
+        }
+        expect(localChoice() == nil, "default on is not a user edit")
+        defaults.set(true, forKey: PartnerQuotaPreference.key)
+        expect(localChoice() == nil, "an older Mac with monitoring enabled cannot reset the ledger")
+        defaults.set(false, forKey: PartnerQuotaPreference.key)
+        let legacyOff = PartnerQuotaChange(enabled: false, changedAtMillis: 0)
+        expect(localChoice() == legacyOff, "migrate the existing opt-out without inventing an edit time")
+        let on = PartnerQuotaChange.edit(true, after: legacyOff, now: now)
+        let off = PartnerQuotaChange.edit(false, after: on, now: now.addingTimeInterval(-5))
+        expect(off.changedAtMillis > on.changedAtMillis, "consecutive local edits advance even when the clock goes back")
+        let tie = PartnerQuotaChange(enabled: true, changedAtMillis: off.changedAtMillis)
+        expect(PartnerQuotaChange.latest(tie, off) == off && PartnerQuotaChange.latest(off, tie) == off,
+               "equal-time conflict resolves consistently")
+        PartnerQuotaPreference.save(off, for: ledger, defaults: defaults)
+        expect(localChoice() == off && PartnerQuotaPreference.hasChecked(ledger, defaults: defaults),
+               "persist the original edit time across restarts and offline retries")
+        expect(PartnerQuotaPreference.change(for: "def", defaults: defaults) == nil,
+               "a different ledger must not inherit this edit")
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel(); StubProtocol.ledger = nil }
+        let key = GistSyncService.partnerPreferenceFilename
+        let localKey = GistSyncService.gistFilename(for: "local")
+        let peerKey = GistSyncService.gistFilename(for: "peer")
+        func file<T: Encodable>(_ value: T) throws -> [String: String] {
+            ["content": String(decoding: try JSONEncoder().encode(value), as: UTF8.self)]
+        }
+        let reading = SyncedRateLimit(observedAtEpoch: now.timeIntervalSince1970, planType: "Ultra",
+                                      usedPercent: 82, windowMinutes: 300, resetsAtEpoch: now.timeIntervalSince1970 + 900)
+        let raw = scan([event(now, 123, "claude-opus")], [], provider: "antigravity")
+        var local = GistSyncService.buildLocalSnapshot(from: raw, deviceId: "local", deviceName: "Mac")
+        local.agyRateLimit = reading
+        var peer = GistSyncService.buildLocalSnapshot(from: raw, deviceId: "peer", deviceName: "Second Mac")
+        peer.agyRateLimit = reading
+        peer.agyPartnerRateLimit = reading
+        let dir = DeviceDirectoryConfig(aliases: ["peer": "Other"])
+        let release = ReleaseManifest(schemaVersion: 1, version: "1.13.0", build: 19, releaseGistId: "abb",
+            sha256: String(repeating: "a", count: 64), zipSizeBytes: 3, chunkCount: 1, publishedAtEpoch: 1)
+        StubProtocol.ledger = [localKey: try file(local), peerKey: try file(peer),
+            GistSyncService.deviceDirectoryFilename: try file(dir), AppUpdater.manifestFilename: try file(release)]
+        func sync(_ choice: PartnerQuotaChange?) async throws -> PartnerQuotaChange? {
+            StubProtocol.edits = []
+            let result = try await GistSyncService.syncWithGistAndReadManifest(token: "test", gistId: ledger,
+                localSnapshot: local, partnerChange: choice, session: session)
+            expect(result.directory == dir && result.manifest == release, "preserve aliases and app updates")
+            if result.partnerChange?.enabled == false {
+                expect(result.peers.first?.agyPartnerRateLimit == nil && result.peers.first?.agyRateLimit == reading,
+                       "filter partner readings from older peers before caching")
+            }
+            return result.partnerChange
+        }
+        let initial = try await sync(nil)
+        expect(initial == nil && StubProtocol.edits.isEmpty, "no preference file for untouched defaults")
+        let seeded = try await sync(legacyOff)
+        expect(seeded == legacyOff && StubProtocol.edits == [key], "upload only the switch when usage is unchanged")
+        local.agyPartnerRateLimit = reading
+        let inherited = try await sync(nil)
+        expect(inherited == legacyOff && StubProtocol.edits.isEmpty, "newly upgraded default-on Mac pulls off before upload")
+        PartnerQuotaPreference.save(inherited, for: ledger, defaults: defaults)
+        expect(!defaults.bool(forKey: PartnerQuotaPreference.key) && localChoice() == legacyOff, "received off persists")
+        StubProtocol.ledger?[localKey] = try file(local)
+        _ = try await sync(nil)
+        let uploaded = try JSONDecoder().decode(DeviceSyncSnapshot.self,
+            from: Data((StubProtocol.ledger![localKey]!["content"] as! String).utf8))
+        expect(StubProtocol.edits == [localKey] && uploaded.agyPartnerRateLimit == nil &&
+               uploaded.agyRateLimit == reading && uploaded.sessions == local.sessions,
+               "remove previously shared partner readings without removing Token totals or Gemini")
+        let reenabled = try await sync(on)
+        expect(reenabled == on && StubProtocol.edits == [key, localKey], "reenable and update snapshot in one PATCH")
+        let replay = try await sync(legacyOff)
+        expect(replay == on && StubProtocol.edits.isEmpty, "an older opt-out cannot undo a later user edit")
+        let offline = try await sync(off)
+        expect(offline == off && StubProtocol.edits == [key, localKey], "newer offline change wins")
+        let old = try await sync(on)
+        expect(old == off && StubProtocol.edits.isEmpty, "stale enabled setting cannot overwrite a newer off")
+        for invalid in [["content": "{"] as [String: Any], ["content": "{}", "truncated": true],
+                        try file(PartnerQuotaChange(schemaVersion: 2, enabled: true, changedAtMillis: 100))] {
+            StubProtocol.ledger?[key] = invalid
+            do { _ = try await sync(on); fatalError("invalid preference accepted") }
+            catch GistSyncError.invalidPartnerPreference {
+                expect(StubProtocol.edits.isEmpty, "never overwrite unavailable or unknown preference data")
+            }
+        }
+    }
+
     static func main() async throws {
         guard NSHomeDirectory().contains("TokenUsageTests."),
               UsageCollectorEngine.codexHome == NSHomeDirectory() + "/custom-codex" else { fatalError("Run scripts/test.sh") }
@@ -395,6 +489,7 @@ import SQLite3
         try checkCacheRecovery()
         try checkSpeedLogs()
         try await checkSync()
+        try await checkPartnerSync()
         try checkPartnerToggle()
         try await checkUpdates()
         try checkSwap()
@@ -407,11 +502,25 @@ private final class StubProtocol: URLProtocol {
     static var patches = 0
     static var peer: String?
     static var local: String?
+    static var ledger: [String: [String: Any]]?
+    static var edits: Set<String> = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        var result: [String: Any] = ["public": !Self.privateTarget]
-        if request.httpMethod == "PATCH" {
+        var result: [String: Any] = ["public": !Self.privateTarget, "files": [:]]
+        if var files = Self.ledger {
+            if request.httpMethod == "PATCH" {
+                let stream = request.httpBodyStream ?? InputStream(data: request.httpBody!)
+                stream.open()
+                defer { stream.close() }
+                let body = try! JSONSerialization.jsonObject(with: stream) as! [String: Any]
+                let changed = body["files"] as! [String: [String: Any]]
+                Self.edits = Set(changed.keys)
+                files.merge(changed) { _, new in new }
+                Self.ledger = files
+            }
+            result["files"] = files
+        } else if request.httpMethod == "PATCH" {
             Self.patches += 1
             let meta: [String: Any] = ["content": Self.peer ?? "{", "truncated": Self.peer == nil]
             result["files"] = ["token-usage-device-peer.json": meta]

@@ -97,6 +97,7 @@ enum GistSyncError: LocalizedError {
     case missingGistScope
     case notPrivate
     case incompletePeer
+    case invalidPartnerPreference
     case invalidResponse(Int, String)
     case malformedPayload
 
@@ -110,6 +111,8 @@ enum GistSyncError: LocalizedError {
             return "无法确认这是私密同步账本，已停止上传。"
         case .incompletePeer:
             return "远端设备数据不完整，已保留上次同步结果。请稍后重试。"
+        case .invalidPartnerPreference:
+            return "无法确认 Claude & GPT 额度开关，已保留本机设置。请稍后再同步。"
         case .missingGistScope:
             return "该 Token 未勾选 gist 权限，请点击「去 GitHub 一键生成」重新生成"
         case .invalidResponse(let code, let detail):
@@ -126,6 +129,7 @@ enum GistSyncError: LocalizedError {
 final class GistSyncService: @unchecked Sendable {
     static let filePrefix = "token-usage-device-"
     static let deviceDirectoryFilename = "02-device-directory.json"
+    static let partnerPreferenceFilename = "03-antigravity-partner-quota.json"
     static let gistDescriptionMarker = "Token Usage Monitor"
     static let schemaVersion = 1
     static let tokenCreationURL = URL(
@@ -481,7 +485,8 @@ final class GistSyncService: @unchecked Sendable {
         token: String,
         preferredGistId: String = "",
         localSnapshot: DeviceSyncSnapshot
-    ) async throws -> (username: String, gistId: String, peers: [DeviceSyncSnapshot], createdNew: Bool) {
+    ) async throws -> (username: String, gistId: String, peers: [DeviceSyncSnapshot], createdNew: Bool,
+                       partnerChange: PartnerQuotaChange?) {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else { throw GistSyncError.missingToken }
 
@@ -510,12 +515,14 @@ final class GistSyncService: @unchecked Sendable {
 
         // 3. Reuse discovered Gist or create a fresh secret Gist
         if !targetGistId.isEmpty {
-            let peers = try await syncWithGist(token: cleanToken, gistId: targetGistId, localSnapshot: localSnapshot)
-            return (username, targetGistId, peers, false)
+            let result = try await syncWithGistAndReadManifest(token: cleanToken, gistId: targetGistId,
+                localSnapshot: localSnapshot, partnerChange: PartnerQuotaPreference.change(for: targetGistId))
+            return (username, targetGistId, result.peers, false, result.partnerChange)
         } else {
-            let newId = try await createSecretGist(token: cleanToken, localSnapshot: localSnapshot)
+            let change = PartnerQuotaPreference.change(for: "")
+            let newId = try await createSecretGist(token: cleanToken, localSnapshot: localSnapshot, partnerChange: change)
             saveCachedPeers([], excludingDeviceId: localSnapshot.deviceId)
-            return (username, newId, [], true)
+            return (username, newId, [], true, change)
         }
     }
 
@@ -570,13 +577,16 @@ final class GistSyncService: @unchecked Sendable {
         return req
     }
 
-    static func createSecretGist(token: String, localSnapshot: DeviceSyncSnapshot) async throws -> String {
+    static func createSecretGist(token: String, localSnapshot: DeviceSyncSnapshot,
+                                 partnerChange: PartnerQuotaChange? = nil) async throws -> String {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else { throw GistSyncError.missingToken }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let snapJson = String(data: try encoder.encode(localSnapshot), encoding: .utf8) ?? "{}"
+        var snapshot = localSnapshot
+        if partnerChange?.enabled == false { snapshot.agyPartnerRateLimit = nil }
+        let snapJson = String(decoding: try encoder.encode(snapshot), as: UTF8.self)
         let fname = gistFilename(for: localSnapshot.deviceId)
 
         let readme = """
@@ -584,13 +594,14 @@ final class GistSyncService: @unchecked Sendable {
         Managed automatically by TokenUsageMonitor. Contains desensitized token metrics per device (`\(filePrefix)<id>.json`). No prompts, code, or credentials are stored here.
         """
 
+        var files = ["00-README.md": ["content": readme], fname: ["content": snapJson]]
+        if let partnerChange {
+            files[partnerPreferenceFilename] = ["content": String(decoding: try encoder.encode(partnerChange), as: UTF8.self)]
+        }
         let payload: [String: Any] = [
             "description": "Token Usage Monitor · Multi-Device Usage Sync (Desensitized)",
             "public": false,
-            "files": [
-                "00-README.md": ["content": readme],
-                fname: ["content": snapJson]
-            ]
+            "files": files
         ]
         let body = try JSONSerialization.data(withJSONObject: payload)
         let req = makeRequest(url: URL(string: "https://api.github.com/gists")!, method: "POST", token: cleanToken, body: body)
@@ -607,13 +618,14 @@ final class GistSyncService: @unchecked Sendable {
         return newId
     }
 
-    static func syncWithGist(
-        token: String,
-        gistId: String,
-        localSnapshot: DeviceSyncSnapshot
-    ) async throws -> [DeviceSyncSnapshot] {
-        let res = try await syncWithGistAndReadManifest(token: token, gistId: gistId, localSnapshot: localSnapshot)
-        return res.peers
+    static func partnerPreference(in files: [String: [String: Any]]) throws -> PartnerQuotaChange? {
+        guard let file = files[partnerPreferenceFilename] else { return nil }
+        guard file["truncated"] as? Bool != true, let content = file["content"] as? String,
+              let change = try? JSONDecoder().decode(PartnerQuotaChange.self, from: Data(content.utf8)),
+              change.schemaVersion == 1, (0...253_402_300_799_999).contains(change.changedAtMillis) else {
+            throw GistSyncError.invalidPartnerPreference
+        }
+        return change
     }
 
     /// Push local snapshot via atomic per-filename PATCH and pull all peer device snapshots + release manifest from the same Gist.
@@ -642,27 +654,45 @@ final class GistSyncService: @unchecked Sendable {
         token: String,
         gistId: String,
         localSnapshot: DeviceSyncSnapshot,
+        partnerChange: PartnerQuotaChange? = nil,
         session: URLSession = .shared
-    ) async throws -> (peers: [DeviceSyncSnapshot], manifest: ReleaseManifest?, directory: DeviceDirectoryConfig?) {
+    ) async throws -> (peers: [DeviceSyncSnapshot], manifest: ReleaseManifest?, directory: DeviceDirectoryConfig?,
+                       partnerChange: PartnerQuotaChange?) {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanId = normalizeGistId(gistId)
         let (url, target) = try await privateSyncTarget(token: cleanToken, gistId: cleanId, session: session)
         let localFname = gistFilename(for: localSnapshot.deviceId)
         let decoder = JSONDecoder()
-        let currentFiles = target["files"] as? [String: [String: Any]]
+        guard let currentFiles = target["files"] as? [String: [String: Any]] else {
+            throw GistSyncError.malformedPayload
+        }
+        let remoteChange = try partnerPreference(in: currentFiles)
+        var resolved = PartnerQuotaChange.latest(partnerChange, remoteChange)
+        // Resolve the switch before comparing or uploading this Mac's very first snapshot.
+        var outgoing = localSnapshot
+        if resolved?.enabled == false { outgoing.agyPartnerRateLimit = nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var edits: [String: [String: String]] = [:]
+        if let resolved, resolved != remoteChange {
+            edits[partnerPreferenceFilename] = ["content": String(decoding: try encoder.encode(resolved), as: UTF8.self)]
+        }
+        func snapshotChanged() -> Bool {
+            guard let previous = currentFiles[localFname], previous["truncated"] as? Bool != true,
+                  let text = previous["content"] as? String,
+                  let snapshot = try? decoder.decode(DeviceSyncSnapshot.self, from: Data(text.utf8)) else { return true }
+            return outgoing.needsUpload(over: snapshot)
+        }
+        if snapshotChanged() {
+            edits[localFname] = ["content": String(decoding: try encoder.encode(outgoing), as: UTF8.self)]
+        }
         let filesDict: [String: [String: Any]]
         // Reuse the preflight GET when only the export time changed. Other devices,
         // aliases and update notifications must still be processed on every poll.
-        if let currentFiles, let previous = currentFiles[localFname], previous["truncated"] as? Bool != true,
-           let text = previous["content"] as? String,
-           let remote = try? decoder.decode(DeviceSyncSnapshot.self, from: Data(text.utf8)),
-           !localSnapshot.needsUpload(over: remote) {
+        if edits.isEmpty {
             filesDict = currentFiles
         } else {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            let content = String(decoding: try encoder.encode(localSnapshot), as: UTF8.self)
-            let body = try JSONSerialization.data(withJSONObject: ["files": [localFname: ["content": content]]])
+            let body = try JSONSerialization.data(withJSONObject: ["files": edits])
             let req = makeRequest(url: url, method: "PATCH", token: cleanToken, body: body)
             let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -674,8 +704,14 @@ final class GistSyncService: @unchecked Sendable {
                 throw GistSyncError.malformedPayload
             }
             filesDict = files
+            let saved = try partnerPreference(in: files)
+            guard PartnerQuotaChange.latest(resolved, saved) == saved else {
+                throw GistSyncError.invalidPartnerPreference
+            }
+            resolved = saved
         }
 
+        let includePartner = resolved?.enabled ?? PartnerQuotaPreference.enabled
         var peers: [DeviceSyncSnapshot] = []
         var releaseManifest: ReleaseManifest?
         var deviceDirectory: DeviceDirectoryConfig?
@@ -709,13 +745,14 @@ final class GistSyncService: @unchecked Sendable {
             }
 
             guard let text = contentStr, let jsonData = text.data(using: .utf8),
-                  let peerSnap = try? decoder.decode(DeviceSyncSnapshot.self, from: jsonData),
+                  var peerSnap = try? decoder.decode(DeviceSyncSnapshot.self, from: jsonData),
                   peerSnap.schemaVersion == schemaVersion else { throw GistSyncError.incompletePeer }
+            if !includePartner { peerSnap.agyPartnerRateLimit = nil }
             if peerSnap.deviceId != localSnapshot.deviceId { peers.append(peerSnap) }
         }
 
-        saveCachedPeers(peers, excludingDeviceId: localSnapshot.deviceId)
-        return (peers, releaseManifest, deviceDirectory)
+        saveCachedPeers(peers, excludingDeviceId: localSnapshot.deviceId, monitorPartnerQuota: includePartner)
+        return (peers, releaseManifest, deviceDirectory, resolved)
     }
 
     static func patchDeviceDirectory(

@@ -125,10 +125,10 @@ enum SnapshotRenderer {
             render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
                    width: 695, height: nil, dark: true, path: "\(outDir)/quotas-partner-trend-small.png")
             store.historyPool = .partner
-            store.monitorPartnerQuota = false
+            store.setPartnerMonitoring(false)
             render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
                    width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/quota-gemini-only.png")
-            store.monitorPartnerQuota = true
+            store.setPartnerMonitoring(true)
             store.loadSynchronously()
             store.historyPool = .codex
             store.selectedTrend = nil
