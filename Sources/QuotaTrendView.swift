@@ -13,7 +13,7 @@ struct QuotaInspection: View {
                 Dot(color: tint, size: 8)
                 Text(status.id.name).font(.headline)
                 Spacer()
-                Text(value.age == .fresh ? "最后读数" : "等待更新")
+                Text(value.age == .fresh ? "最后读数" : "上次读数")
                     .foregroundStyle(.secondary)
                 Text(value.stamp).fontWeight(.medium)
             }

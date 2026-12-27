@@ -264,7 +264,7 @@ struct SidebarView: View {
                                         HStack {
                                             Text(item.value.shortWindowLabel)
                                             Spacer()
-                                            Text("等待更新")
+                                            Text(item.age() == .expired ? "上轮结束" : "上次已用 " + Formatters.percent(item.value.usedPercent))
                                         }
                                         .font(.caption).foregroundStyle(muted).frame(height: 18)
                                     }

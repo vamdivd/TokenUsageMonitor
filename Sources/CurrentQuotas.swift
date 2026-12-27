@@ -237,12 +237,19 @@ struct QuotaWaitingRow: View {
     let pool: QuotaPool
     let compact: Bool
 
+    private var title: String {
+        guard let reading = QuotaDial.Reading(window: item.value, pool: pool, now: Date(), observedAt: item.observedAt),
+              reading.age != .expired else { return item.value.limitTitle + " · 上轮已结束" }
+        let reset = reading.reset == nil ? "" : " · \(reading.countdown) 后重置"
+        return "\(item.value.limitTitle) · 上次剩余 \(reading.label)" + reset
+    }
+
     var body: some View {
         Button {
             store.showQuota(pool, window: item.value, openWindow: compact)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                Label(item.value.limitTitle + " · 等待更新", systemImage: "clock")
+                Label(title, systemImage: "clock")
                     .font(.callout.weight(.medium))
                 Text("上次读数 " + item.lastRead).font(.caption).foregroundStyle(.secondary)
             }

@@ -324,7 +324,7 @@ final class GistSyncService: @unchecked Sendable {
             deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Mac" : deviceName,
             platform: "macOS",
             exportedAtEpoch: Date().timeIntervalSince1970,
-            rateLimit: encodeSyncedRL(localScan.rateLimit),
+            rateLimit: encodeSyncedRL(localScan.rateLimit?.currentCodexQuota),
             agyRateLimit: encodeSyncedRL(localScan.agyRateLimit),
             agyPartnerRateLimit: monitorPartnerQuota ? encodeSyncedRL(localScan.agyPartnerRateLimit) : nil,
             sessions: syncedSessions

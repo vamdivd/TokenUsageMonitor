@@ -890,6 +890,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
             enriched.append(EnrichedSession(parsed: s, effectiveTag: tag, title: title, project: pShort, projectPath: pFull, gitBranch: "", isSubagent: isSub))
         }
 
+        // Account polls can update the display and reset timer, but never become
+        // local token events or precise samples for progress comparisons.
+        latestRL = CodexQuotaCache.latest(log: latestRL, poll: CodexQuotaCache().load())
         let quotaEst = computeQuotaEstimate(codexFiles: Array(codexByUid.values), latestRL: latestRL)
         let (agyGeminiRL, agyPartnerRL, agyHistory) = fetchAndRecordAgyQuotas()
         var geminiEvents: [UsageEvent] = [], partnerEvents: [UsageEvent] = []
@@ -1698,7 +1701,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
             if let prl = peer.rateLimit {
                 let peerObs = Date(timeIntervalSince1970: prl.observedAtEpoch)
                 if mergedRL == nil || peerObs > mergedRL!.observedAt {
-                    mergedRL = decodeSyncedRL(prl, limitName: "")
+                    if let quota = decodeSyncedRL(prl, limitName: "").currentCodexQuota {
+                        mergedRL = quota
+                    }
                 }
             }
             // Adopt fresher global Gemini native rate limit from peer if newer

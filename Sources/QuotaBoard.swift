@@ -99,8 +99,8 @@ private struct QuotaPanel: View {
     private var selected: QuotaSlot? {
         guard let slot = store.selectedTrend else { return nil }
         // Follow the active Antigravity group when the user switches it on the dial.
-        let pool = dials.first { ($0.id == .codex) == (slot.pool == .codex) }?.id
-        return pool.map { QuotaSlot(pool: $0, period: slot.period) } ?? statuses.first?.id
+        guard let dial = dials.first(where: { ($0.id == .codex) == (slot.pool == .codex) }) else { return statuses.first?.id }
+        return QuotaSlot(pool: dial.id, period: dial.group.weeklyOnly ? .weekly : slot.period)
     }
 
     var body: some View {
@@ -160,7 +160,7 @@ private struct QuotaPanel: View {
         Menu {
             ForEach(dials) { dial in
                 Button(dial.id.name) {
-                    store.showTrend(QuotaSlot(pool: dial.id, period: slot.period))
+                    store.showTrend(QuotaSlot(pool: dial.id, period: dial.group.weeklyOnly ? .weekly : slot.period))
                 }
             }
         } label: {
@@ -169,13 +169,17 @@ private struct QuotaPanel: View {
         }
         .menuStyle(.borderlessButton).fixedSize().disabled(dials.count < 2)
         .accessibilityLabel("选择额度池，当前为" + slot.pool.name)
-        Picker("周期", selection: Binding(get: { slot.period }, set: { period in
-            store.showTrend(QuotaSlot(pool: slot.pool, period: period))
-        })) {
-            Text("5h").tag(QuotaPeriod.fiveHours)
-            Text("7d").tag(QuotaPeriod.weekly)
+        if dials.first(where: { $0.id == slot.pool })?.group.weeklyOnly == true {
+            Text("7d").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+        } else {
+            Picker("周期", selection: Binding(get: { slot.period }, set: { period in
+                store.showTrend(QuotaSlot(pool: slot.pool, period: period))
+            })) {
+                Text("5h").tag(QuotaPeriod.fiveHours)
+                Text("7d").tag(QuotaPeriod.weekly)
+            }
+            .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
         }
-        .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
     }
 }
 

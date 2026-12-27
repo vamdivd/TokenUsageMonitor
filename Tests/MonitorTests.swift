@@ -118,8 +118,8 @@ import SQLite3
         let t = Int(now.timeIntervalSince1970) - 600
         let text = """
         {"type":"turn_context","payload":{"model":"gpt-5"}}
-        {"type":"event_msg","timestamp":\(t),"payload":{"type":"token_count","rate_limits":{"plan_type":"pro","primary":{"used_percent":1,"window_minutes":300,"resets_at":\(t+17000)},"secondary":{"used_percent":20,"window_minutes":10080,"resets_at":\(t+600000)}}}}
-        {"type":"event_msg","timestamp":\(t+100),"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":300},"last_token_usage":{"input_tokens":250,"cached_input_tokens":100,"output_tokens":50}},"rate_limits":{"plan_type":"pro","primary":{"used_percent":25,"window_minutes":300,"resets_at":\(t+17001)},"secondary":{"used_percent":40,"window_minutes":10080,"resets_at":\(t+600000)}}}}
+        {"type":"event_msg","timestamp":\(t),"payload":{"type":"token_count","rate_limits":{"plan_type":"plus","primary":{"used_percent":1,"window_minutes":300,"resets_at":\(t+17000)},"secondary":{"used_percent":20,"window_minutes":10080,"resets_at":\(t+600000)}}}}
+        {"type":"event_msg","timestamp":\(t+100),"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":300},"last_token_usage":{"input_tokens":250,"cached_input_tokens":100,"output_tokens":50}},"rate_limits":{"plan_type":"plus","primary":{"used_percent":25,"window_minutes":300,"resets_at":\(t+17001)},"secondary":{"used_percent":40,"window_minutes":10080,"resets_at":\(t+600000)}}}}
         {"type":"event_msg","timestamp":\(t+120),"payload":{"type":"token_count","rate_limits":{"limit_id":"other","primary":{"used_percent":90,"window_minutes":300,"resets_at":\(t+17000)}}}}
         """
         try text.write(to: f, atomically: true, encoding: .utf8)
@@ -141,7 +141,7 @@ import SQLite3
         let summary = engine.aggregate(raw, daysWindow: .d30, providerFilter: .all, search: "")
         let groups = QuotaGroup.available(summary, cycles: rows, now: now)
         expect(groups.count == 1 && groups.first?.windows.map(\.id) == [300, 10080], "sort windows without duplicates")
-        let weeklyPoll = #"{"type":"event_msg","timestamp":\#(t+140),"payload":{"type":"token_count","rate_limits":{"plan_type":"pro","secondary":{"used_percent":42,"window_minutes":10080,"resets_at":\#(t+600000)}}}}"#
+        let weeklyPoll = #"{"type":"event_msg","timestamp":\#(t+140),"payload":{"type":"token_count","rate_limits":{"plan_type":"plus","secondary":{"used_percent":42,"window_minutes":10080,"resets_at":\#(t+600000)}}}}"#
         try (text + "\n" + weeklyPoll).write(to: f, atomically: true, encoding: .utf8)
         let update = engine.scan()
         let latest = engine.aggregate(update, daysWindow: .d30, providerFilter: .all, search: "")
@@ -160,7 +160,7 @@ import SQLite3
         expect(exported == (try? QuotaHistory.export(history(update))), "curve data stays out of history export")
         let expired = QuotaGroup.available(latest, cycles: history(update), now: now.addingTimeInterval(18000))
         expect(expired[0].windows.map(\.id) == [10080], "expired historical observations excluded")
-        let changed = history(scan([], [reading(now.addingTimeInterval(-1000), 100, 45, plan: "plus", period: .fiveHours)]))
+        let changed = history(scan([], [reading(now.addingTimeInterval(-1000), 100, 45, plan: "business", period: .fiveHours)]))
         expect(QuotaGroup.available(latest, cycles: changed, now: now)[0].windows.map(\.id) == [10080],
                "do not restore a different plan's quota")
     }
@@ -480,6 +480,7 @@ import SQLite3
               UsageCollectorEngine.codexHome == NSHomeDirectory() + "/custom-codex" else { fatalError("Run scripts/test.sh") }
         try checkCycles()
         checkQuotaBoard()
+        try checkCodexQuota()
         try checkProgress()
         try checkSpeeds()
         checkAggregation()

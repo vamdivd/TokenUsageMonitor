@@ -394,6 +394,8 @@ struct QuotaGroup: Identifiable {
     let secondary: QuotaTokenEstimate?
     var id: QuotaPool { pool }
     var missingWindow: RateLimitWindowInfo? = nil
+    var weeklyOnly: Bool { pool == .codex && rate.isCodexPro }
+    var periods: [QuotaPeriod] { weeklyOnly ? [.weekly] : QuotaPeriod.allCases }
 
     struct Window: Identifiable {
         let value: RateLimitWindowInfo
@@ -409,6 +411,7 @@ struct QuotaGroup: Identifiable {
             values.append(Window(value: s, estimate: secondary, observedAt: s.observedAt ?? rate.observedAt))
         }
         if let missingWindow { values.append(Window(value: missingWindow, estimate: nil, observedAt: missingWindow.observedAt ?? rate.observedAt)) }
+        if weeklyOnly { return values.filter { $0.id == QuotaPeriod.weekly.rawValue } }
         return values.sorted { $0.id < $1.id }
     }
 
@@ -425,12 +428,13 @@ struct QuotaGroup: Identifiable {
             let plan = group.rate.planType.lowercased()
             // A poll can report just one of two independent windows. The missing
             // window is display-only. Do not publish it with a new timestamp.
-            guard group.pool == .codex, group.windows.count == 1,
-                  let minutes = group.windows.first?.id, QuotaPeriod(rawValue: minutes) != nil,
+            let windows = group.windows
+            guard group.pool == .codex, (group.weeklyOnly ? windows.isEmpty : windows.count == 1),
+                  let missing = group.periods.first(where: { period in !windows.contains { $0.id == period.rawValue } }),
                   !["", "unknown", "未知", "混合"].contains(plan),
                   let current = cycles.first(where: {
                       $0.pool == group.pool && $0.plan.lowercased() == plan &&
-                      $0.period.rawValue != minutes && $0.start <= now && $0.end > now && !$0.endedEarly
+                      $0.period == missing && $0.start <= now && $0.end > now && !$0.endedEarly
                   }) else { return result }
             result.missingWindow = RateLimitWindowInfo(usedPercent: current.lastPercent,
                                                        windowMinutes: current.period.rawValue, resetsAt: current.reset,

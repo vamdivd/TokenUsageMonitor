@@ -103,11 +103,11 @@ private struct DialFace: View {
                              endAngle: .degrees(start + span * fraction), clockwise: span < 0)
                     context.stroke(p, with: shading, style: .init(lineWidth: diameter * weight, lineCap: .round))
                 }
-                for period in QuotaPeriod.allCases {
+                for period in dial.group.periods {
                     let upper = period == .fiveHours
                     let reading = upper ? dial.short : dial.weekly
-                    let start = upper ? 204.0 : 186.0
-                    let span = upper ? 132.0 : -192.0
+                    let start = dial.group.weeklyOnly ? -90.0 : (upper ? 204.0 : 186.0)
+                    let span = dial.group.weeklyOnly ? 360.0 : (upper ? 132.0 : -192.0)
                     let ink: Color = colors.dark ? .white : .black
                     let track = ink.opacity(contrast == .increased ? 0.2 : 0.095)
                     arc(start, span, 1, 0.45, 0.074, .color(track))
@@ -142,7 +142,7 @@ private struct DialFace: View {
             .frame(width: 28, height: 28)
         }
         .frame(width: 86, height: 86)
-        .help("上弧为 5 小时，下弧为 7 天。彩色外弧表示剩余额度，内弧表示距重置的剩余时间。")
+        .help(dial.group.weeklyOnly ? "外环表示本周剩余额度，内环表示距周额度重置的剩余时间。" : "上弧为 5 小时，下弧为 7 天。彩色外弧表示剩余额度，内弧表示距重置的剩余时间。")
         .accessibilityHidden(true)
     }
 }
@@ -196,7 +196,7 @@ struct QuotaDialView: View {
 
     private var readings: some View {
         VStack(spacing: horizontal ? 4 : 0) {
-            line(.fiveHours, dial.short)
+            if !dial.group.weeklyOnly { line(.fiveHours, dial.short) }
             line(.weekly, dial.weekly)
         }
         .padding(.vertical, horizontal ? 9 : 4).padding(.horizontal, 2)
@@ -245,33 +245,51 @@ struct QuotaDialView: View {
         let reset = value?.reset.map { Formatters.dateTimeShort.string(from: $0) }
         let status = reset.map { "重置时间 \($0)" } ?? (value?.countdown == "待用" ? "满额待用" : "重置时间未知")
         let summary = value.map {
-            $0.age == .fresh ? "剩余 \($0.label)，\(status)" : "等待更新，上次读数 \($0.stamp)"
+            $0.age == .expired ? "上轮已结束，上次读数 \($0.stamp)" : "剩余 \($0.label)，\(status)，读数时间 \($0.stamp)"
         } ?? "暂无额度读数"
         return Button {
             if let value { open(value.window) }
         } label: {
-            HStack(spacing: 4) {
-                Text(period.tag)
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .frame(width: 30, height: 19)
-                    .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .circular))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .circular).strokeBorder(.primary.opacity(0.16), lineWidth: 0.65))
-                Text(value?.label ?? "—")
-                    .font(.system(size: 15, weight: .bold, design: .rounded))
-                    .foregroundStyle(tint)
-                    .frame(width: 43)
-                Rectangle().fill(.primary.opacity(0.13)).frame(width: 1, height: 13)
-                Text(value?.countdown ?? "暂无读数")
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary.opacity(0.8))
+            VStack(spacing: horizontal ? 4 : 0) {
+                HStack(spacing: 4) {
+                    Text(period.tag)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .frame(width: 30, height: 19)
+                        .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .circular).strokeBorder(.primary.opacity(0.16), lineWidth: 0.65))
+                    Text(value?.label ?? "—")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundStyle(tint)
+                        .frame(width: 43)
+                    Rectangle().fill(.primary.opacity(0.13)).frame(width: 1, height: 13)
+                    let showTime = !dial.group.weeklyOnly && value?.age == .stale
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(value?.countdown ?? "暂无读数")
+                            .font(.system(size: showTime ? 12 : 14, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary.opacity(0.8))
+                        if showTime, let value {
+                            Text("上次 " + Formatters.timeOnly.string(from: value.observedAt))
+                                .font(.system(size: 9)).foregroundStyle(.secondary)
+                        }
+                    }
                     .frame(width: 56, alignment: .leading)
                     .padding(.leading, 2)
+                }
+                .frame(maxWidth: .infinity).frame(height: 25)
+                if dial.group.weeklyOnly, let value {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                        Text((value.age == .fresh ? "读数 " : "上次读数 ") + value.stamp)
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary).frame(height: 25)
+                }
             }
             .monospacedDigit().lineLimit(1).minimumScaleFactor(0.72)
-            .frame(maxWidth: .infinity).frame(height: 25)
             .opacity(value == nil ? 0.54 : 1)
         }
         .buttonStyle(NavigationRowStyle())
+        .help(summary)
         .focused(focus, equals: slot)
         .disabled(value == nil)
         .onHover { inside in

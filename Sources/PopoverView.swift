@@ -141,6 +141,7 @@ struct PopoverView: View {
             }
         )
         .onAppear {
+            store.requestCodexQuota(.menu)
             store.openDashboardAction = { openWindow(id: "dashboard") }
             store.openSettingsAction = { openWindow(id: "settings-window") }
             store.dismissPopoverAction = { dismiss() }

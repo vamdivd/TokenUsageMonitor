@@ -70,7 +70,7 @@ extension MonitorTests {
             RateLimitWindowInfo(usedPercent: used, windowMinutes: period.rawValue, resetsAt: reset)
         }
         func group(_ pool: QuotaPool, _ first: RateLimitWindowInfo, _ second: RateLimitWindowInfo? = nil) -> QuotaGroup {
-            let rate = RateLimitSnapshot(observedAt: base, planType: "pro", limitName: "",
+            let rate = RateLimitSnapshot(observedAt: base, planType: pool == .codex && first.windowMinutes == 300 ? "plus" : "pro", limitName: "",
                                          primary: first, secondary: second)
             return QuotaGroup(pool: pool, rate: rate, primary: nil, secondary: nil)
         }
@@ -107,7 +107,8 @@ extension MonitorTests {
         expect(read(0.1, january)?.label == ">99%" && read(100, january)?.label == "0%", "limits")
         expect(read(.nan, january) == nil && read(120, january) == nil, "invalid percentages")
         let stale = QuotaDial(group: codex, now: base.addingTimeInterval(1801))
-        expect(stale.weekly?.age == .stale && stale.weekly?.countdown == "等待更新" &&
+        expect(stale.weekly?.age == .stale && stale.weekly?.countdown == "6d 19h" &&
+               stale.weekly?.label == "85%" && stale.weekly?.timeFraction != nil &&
                stale.weekly?.lead == nil, "scan time cannot renew an old percentage")
         var past = window(12, january)
         past.observedAt = base.addingTimeInterval(-7200)
@@ -119,11 +120,11 @@ extension MonitorTests {
         func trace(_ values: [Double], interval: Double = 600, plans: [String] = [], end: Date? = nil,
                    period: QuotaPeriod = .fiveHours) -> QuotaTrace {
             let samples = values.enumerated().map { i, pct in
-                QuotaReading(pool: .codex, period: period, plan: plans.isEmpty ? "pro" : plans[i],
+                QuotaReading(pool: .codex, period: period, plan: plans.isEmpty ? "plus" : plans[i],
                              timestamp: base.addingTimeInterval(Double(i + 1 - values.count) * interval),
                              reset: end ?? reset, percent: pct)
             }
-            return QuotaTrace(period: period, reset: end ?? reset, plan: "pro", samples: samples)
+            return QuotaTrace(period: period, reset: end ?? reset, plan: "plus", samples: samples)
         }
         let rapid = trace([40, 50, 60])
         let high = group(.codex, window(60, reset, .fiveHours))
@@ -146,7 +147,7 @@ extension MonitorTests {
                trace([20, 40, 60], interval: 2000).projectedEnd == nil, "do not draw through gaps")
         expect(trace([20, 40, 32]).projectedEnd == nil, "backwards reading invalidates rate")
         expect(trace([30, 30, 30]).projectedEnd == nil, "plateau")
-        expect(trace([20, 40, 60], plans: ["plus", "pro", "pro"]).points.count == 2, "no plan mixing")
+        expect(trace([20, 40, 60], plans: ["pro", "plus", "plus"]).points.count == 2, "no plan mixing")
         expect(trace([25, 35, 45], interval: 7200, end: base.addingTimeInterval(5*86400),
                      period: .weekly).projectedEnd != nil, "weekly range")
         let dense = trace((0..<5000).map { Double($0) / 100 }, interval: 1)

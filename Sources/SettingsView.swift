@@ -115,6 +115,23 @@ struct SettingsView: View {
 
     private var data: some View {
         Form {
+            Section {
+                Toggle("每 5 分钟查询 Codex 额度", isOn: $store.codexPollingEnabled)
+                    .toggleStyle(.switch)
+                if store.codexPollingEnabled {
+                    LabeledContent("账号额度") {
+                        Text(store.readingCodexQuota ? "正在查询…" : store.codexQueryStatus)
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("立即查询") { store.requestCodexQuota(.manual) }
+                            .disabled(store.readingCodexQuota)
+                    }
+                }
+            } header: {
+                Text("Codex 额度")
+            } footer: {
+                Text("使用本机已登录的 Codex 查询，打开菜单时会刷新过期读数。关闭后仍可从日志和同步设备读取额度。")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
             Section("日志扫描") {
                 Picker("自动刷新", selection: $store.refreshIntervalSeconds) {
                     Text("每 15 秒").tag(15)

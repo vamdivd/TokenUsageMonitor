@@ -158,7 +158,8 @@ struct QuotaStatus: Identifiable {
     }
 
     var outcome: String {
-        if reading.age != .fresh { return "等待更新 · 上次 " + reading.stamp }
+        if reading.age == .expired { return "上轮已结束，暂无本轮读数" }
+        if reading.age == .stale { return "上次 " + reading.stamp + " · 暂停预测" }
         if reading.remaining == 0 { return "额度已用完" }
         if reading.reset == nil { return reading.remaining == 100 ? "满额待用" : "重置时间未知" }
         if let exhaust { return "预计 " + Formatters.dateTimeShort.string(from: exhaust) + " 用完" }
@@ -168,7 +169,7 @@ struct QuotaStatus: Identifiable {
 
     var menuTitle: String {
         switch reading.age {
-        case .expired: return id.name + " 等待更新"
+        case .expired: return id.name + " 上轮结束"
         case .stale: return id.name + " 上次余 " + reading.label
         case .fresh: return id.name + " 余 " + reading.label
         }
@@ -185,7 +186,7 @@ struct QuotaStatus: Identifiable {
     static func prioritized(groups: [QuotaGroup], traces: [QuotaSlot: QuotaTrace], now: Date = Date()) -> [Self] {
         groups.flatMap { group in
             let dial = QuotaDial(group: group, now: now)
-            return QuotaPeriod.allCases.compactMap { Self(dial: dial, period: $0, traces: traces, now: now) }
+            return group.periods.compactMap { Self(dial: dial, period: $0, traces: traces, now: now) }
         }.sorted { a, b in
             if a.rank != b.rank { return a.rank < b.rank }
             if let x = a.exhaust, let y = b.exhaust, x != y { return x < y }

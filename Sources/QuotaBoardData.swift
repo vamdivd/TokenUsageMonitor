@@ -71,13 +71,12 @@ struct QuotaDial: Identifiable {
                   pool == .codex || window.usedPercent > 0 else {
                 reset = nil
                 timeFraction = nil
-                countdown = age == .fresh ? (remaining == 100 ? "待用" : "—") : "等待更新"
+                countdown = age == .expired ? "上轮结束" : (remaining == 100 ? "待用" : "—")
                 return
             }
             reset = date
             let seconds = date.timeIntervalSince(now)
-            timeFraction = age == .fresh ? min(1, seconds / period.duration) : nil
-            guard age == .fresh else { countdown = "等待更新"; return }
+            timeFraction = min(1, seconds / period.duration)
             let minutes = max(1, Int(seconds / 60))
             let hours = minutes / 60
             if hours >= 24 { countdown = "\(hours / 24)d \(hours % 24)h" }

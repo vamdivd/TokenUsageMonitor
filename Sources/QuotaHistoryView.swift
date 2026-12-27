@@ -66,8 +66,14 @@ struct QuotaHistoryPage: View {
             Picker("额度池", selection: $store.historyPool) {
                 ForEach(store.monitoredPools) { Text($0.name).tag($0) }
             }
-            Picker("周期", selection: $store.historyPeriod) {
-                ForEach(QuotaPeriod.allCases) { Text($0.name).tag($0) }
+            if store.historyPeriods.count == 1 {
+                Text("每周").foregroundStyle(.secondary)
+            } else {
+                Picker("周期", selection: $store.historyPeriod) {
+                    ForEach(store.historyPeriods) { period in
+                        Text(store.proHistory && period == .fiveHours ? "5 小时（历史）" : period.name).tag(period)
+                    }
+                }
             }
             Spacer(minLength: 4)
             Button {

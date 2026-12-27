@@ -83,10 +83,18 @@ final class UsageStore: ObservableObject {
     var quotaStatuses: [QuotaStatus] {
         QuotaStatus.prioritized(groups: quotaGroups, traces: quotaTraces)
     }
+    var proHistory: Bool { historyPool == .codex && overview?.rateLimit?.isCodexPro == true }
+    var historyPeriods: [QuotaPeriod] {
+        if proHistory && !quotaCycles.contains(where: { $0.pool == .codex && $0.period == .fiveHours }) {
+            return [.weekly]
+        }
+        return QuotaPeriod.allCases
+    }
     @Published var historyPool: QuotaPool = .codex {
         didSet {
             selectedCycleID = nil
-            if !quotaCycles.contains(where: { $0.pool == historyPool && $0.period == historyPeriod }),
+            if proHistory { historyPeriod = .weekly }
+            else if !quotaCycles.contains(where: { $0.pool == historyPool && $0.period == historyPeriod }),
                let available = quotaCycles.first(where: { $0.pool == historyPool }) {
                 historyPeriod = available.period
             }
@@ -226,6 +234,18 @@ final class UsageStore: ObservableObject {
             restartTimer()
         }
     }
+    @Published var codexPollingEnabled: Bool {
+        didSet {
+            guard liveMode else { return }
+            UserDefaults.standard.set(codexPollingEnabled, forKey: "codexPollingEnabled")
+            startCodexTimer()
+        }
+    }
+    @Published private(set) var readingCodexQuota = false
+    @Published private(set) var codexQueryStatus = "等待首次查询"
+    private var codexTimer: Timer?
+    private var codexPolling = CodexQuotaPolling()
+    private var pendingQuotaScan = false
     @Published var launchAtLogin = false
 
     // MARK: Multi-Device GitHub Secret Gist Sync State
@@ -369,11 +389,15 @@ final class UsageStore: ObservableObject {
         menuBarStyle = MenuBarDisplayStyle(rawValue: d.string(forKey: "menuBarStyle") ?? "") ?? .compactGauge
         let iv = d.integer(forKey: "refreshIntervalSeconds")
         refreshIntervalSeconds = iv > 0 ? iv : 30
+        codexPollingEnabled = d.object(forKey: "codexPollingEnabled") as? Bool ?? true
         launchAtLogin = FileManager.default.fileExists(atPath: Self.launchAgentURL.path)
 
         let loadedPeers = autoStart ? GistSyncService.loadCachedPeers(excludingDeviceId: devId) : []
         self.cachedPeers = loadedPeers
         self.syncedPeerCount = loadedPeers.count
+        if let cached = CodexQuotaCache().load() {
+            codexQueryStatus = "上次成功 " + Formatters.dateTimeShort.string(from: cached.observedAt)
+        }
 
         if autoStart {
             if gistSyncEnabled && isGitHubConnected {
@@ -388,6 +412,7 @@ final class UsageStore: ObservableObject {
             if quotaNotificationsEnabled || paceNotificationsEnabled || progressNotificationsEnabled { requestNotificationPermissionIfNeeded() }
             refresh()
             restartTimer()
+            startCodexTimer()
             startGistTimer()
             startAgyCliQuotaTimer()
             registerAppActivationObserver()
@@ -455,6 +480,7 @@ final class UsageStore: ObservableObject {
                 guard let self else { return }
                 self.isSystemSleeping = true
                 self.timer?.invalidate()
+                self.codexTimer?.invalidate()
                 self.gistTimer?.invalidate()
                 self.agyCliTimer?.invalidate()
             }
@@ -464,6 +490,7 @@ final class UsageStore: ObservableObject {
                 guard let self else { return }
                 self.isSystemSleeping = false
                 self.restartTimer()
+                self.startCodexTimer()
                 self.startGistTimer()
                 self.startAgyCliQuotaTimer()
                 self.refresh(force: false)
@@ -522,6 +549,7 @@ final class UsageStore: ObservableObject {
 
     func refreshAndSync() {
         refresh()
+        requestCodexQuota(.manual)
         if gistSyncEnabled { syncGistNow(silent: true) }
     }
 
@@ -545,7 +573,8 @@ final class UsageStore: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isRefreshing = false
-                guard preferenceRevision == self.quotaPreferenceRevision else {
+                guard preferenceRevision == self.quotaPreferenceRevision, !self.pendingQuotaScan else {
+                    self.pendingQuotaScan = false
                     self.refresh(force: force)
                     return
                 }
@@ -568,6 +597,7 @@ final class UsageStore: ObservableObject {
         let ov = engine.aggregate(merged, daysWindow: .d30, providerFilter: .all, search: "")
         overview = ov
         (quotaCycles, quotaTraces) = QuotaTrace.analyze(local: raw, merged: merged, overview: ov)
+        if !historyPeriods.contains(historyPeriod) { historyPeriod = .weekly }
         todayCodexSpeed = QuotaHistory.todaySpeed(local: raw, cycles: quotaCycles)
         updateProgressSignals()
         reaggregateSynchronously()
@@ -595,6 +625,7 @@ final class UsageStore: ObservableObject {
                 self.lastMergedScan = merged
                 self.overview = ov
                 self.quotaCycles = history
+                if !self.historyPeriods.contains(self.historyPeriod) { self.historyPeriod = .weekly }
                 self.quotaTraces = traces
                 self.todayCodexSpeed = todaySpeed
                 if current == self.filters {
@@ -953,6 +984,39 @@ final class UsageStore: ObservableObject {
         guard refreshIntervalSeconds > 0 else { return }
         timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(refreshIntervalSeconds), repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    private func startCodexTimer() {
+        codexTimer?.invalidate()
+        guard liveMode, codexPollingEnabled, !isSystemSleeping else { return }
+        requestCodexQuota(.scheduled)
+        codexTimer = Timer.scheduledTimer(withTimeInterval: CodexQuotaPolling.interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.requestCodexQuota(.scheduled) }
+        }
+    }
+
+    func requestCodexQuota(_ trigger: CodexQuotaPolling.Trigger) {
+        guard liveMode, codexPollingEnabled, !isSystemSleeping,
+              codexPolling.begin(trigger, current: overview?.rateLimit) else { return }
+        readingCodexQuota = true
+        Task {
+            defer {
+                codexPolling.finish()
+                readingCodexQuota = false
+            }
+            do {
+                let value = try await Task.detached(priority: .utility) {
+                    try CodexQuotaClient.read()
+                }.value
+                guard codexPollingEnabled else { return }
+                try CodexQuotaCache().save(value)
+                codexQueryStatus = "上次成功 " + Formatters.dateTimeShort.string(from: value.observedAt)
+                if isRefreshing { pendingQuotaScan = true }
+                else { refresh() }
+            } catch {
+                codexQueryStatus = ((error as? CodexQuotaClient.Failure) ?? .unavailable).message
+            }
         }
     }
 
@@ -1377,7 +1441,7 @@ final class UsageStore: ObservableObject {
                 .map { Int($0.reading.window.usedPercent.rounded()) }.max()
         }
         let oaPct = peak(.codex), gPct = peak(.gemini), pPct = peak(.partner)
-        let oaStr = oaPct.map { "Codex 已用 \($0)%" }
+        let oaStr = oaPct.map { "Codex 已用 \($0)%" } ?? statuses.first(where: { $0.id.pool == .codex })?.menuTitle
         let googleDetailStr: String? = {
             if let g = gPct, let p = pPct { return "Google 已用 \(g)%/\(p)%" }
             if let g = gPct { return "Google 已用 \(g)%" }
@@ -1396,7 +1460,7 @@ final class UsageStore: ObservableObject {
         let peakParts = [oaStr, googlePeakStr].compactMap { $0 }
         let peakJoined = peakParts.isEmpty ? nil : peakParts.joined(separator: " · ")
 
-        let fallback = statuses.isEmpty ? today : "等待更新"
+        let fallback = statuses.first?.menuTitle ?? today
         switch menuBarStyle {
         case .compactGauge: return statuses.first?.menuTitle ?? today
         case .todayAndTripleQuota: return detailJoined.map { "\(today) · \($0)" } ?? today
@@ -1405,7 +1469,7 @@ final class UsageStore: ObservableObject {
         case .tripleQuotaOnly: return detailJoined ?? fallback
         case .dualQuotaOnly: return peakJoined ?? fallback
         case .todayOnly: return today
-        case .quotaOnly: return oaStr ?? "Codex 等待更新"
+        case .quotaOnly: return oaStr ?? "Codex 暂无读数"
         case .iconOnly: return ""
         }
     }

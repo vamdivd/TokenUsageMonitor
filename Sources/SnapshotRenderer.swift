@@ -54,7 +54,7 @@ enum SnapshotRenderer {
         }, width: width, height: nil, dark: true, path: "\(outDir)/quota-menu.png")
         render(QuotaBoard(store: store, compact: true, inspection: main).padding(13).background(Palette.canvas),
                width: width, height: nil, dark: true, path: "\(outDir)/quota-inspect.png")
-        for period in QuotaPeriod.allCases {
+        for period in dial.group.periods {
             store.selectedTrend = QuotaSlot(pool: dial.id, period: period)
             render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
                    width: width, height: nil, dark: true, path: "\(outDir)/quota-trend-\(period.tag).png")
@@ -80,6 +80,8 @@ enum SnapshotRenderer {
         let peers = withPeers ? GistSyncService.loadCachedPeers(excludingDeviceId: id) : []
         store.loadSynchronously(simulatedPeers: peers)
         render(SettingsView(store: store), width: 550, height: nil, dark: true, path: "\(outDir)/quota-settings.png")
+        render(SettingsView(store: store, initial: .data), width: 550, height: nil, dark: false,
+               path: "\(outDir)/quota-data.png")
         renderQuotaPanels(store, outDir)
         if !store.quotaGroups.isEmpty {
             render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
