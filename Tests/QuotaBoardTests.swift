@@ -1,6 +1,64 @@
 import Foundation
 
 extension MonitorTests {
+    static func checkPartnerToggle() throws {
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        precondition(home.path.contains("TokenUsageTests."))
+        let cli = home.appendingPathComponent(".local/bin/agy")
+        try FileManager.default.createDirectory(at: cli.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let reset = Int(now.timeIntervalSince1970) + 7200
+        func fixture(remaining: Double) throws {
+            let script = """
+            #!/bin/sh
+            echo '{"command":{"data":{"groups":[
+              {"displayName":"Gemini","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.79,"resetTime":\(reset)}]},
+              {"displayName":"Claude and GPT","buckets":[{"bucketId":"3p-5h","remainingFraction":\(remaining),"resetTime":\(reset)}]}
+            ]}}}'
+            """
+            try script.write(to: cli, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        }
+        expect(PartnerQuotaPreference.enabled, "existing installations retain both pools by default")
+        defer { UserDefaults.standard.removeObject(forKey: PartnerQuotaPreference.key) }
+        try fixture(remaining: 0.01)
+        let engine = UsageCollectorEngine()
+        expect(engine.refreshAgyQuotasViaCLIIfAvailable(), "record both provider buckets")
+        let initial = engine.scan()
+        expect(initial.agyPartnerRateLimit?.primary?.usedPercent == 99, "partner before disabling")
+        var peer = GistSyncService.buildLocalSnapshot(from: initial, deviceId: "another", deviceName: "another")
+        GistSyncService.saveCachedPeers([peer], excludingDeviceId: "local")
+        let events = scan([event(now, 100, "gemini-pro"), event(now, 150, "claude-opus"),
+                           event(now, 200, "gpt-5")], [], provider: "antigravity")
+        PartnerQuotaPreference.enabled = false
+        let disabled = UsageCollectorEngine()
+        expect(!disabled.monitorPartnerQuota, "a new collector reads the saved preference")
+        try fixture(remaining: 0.25)
+        expect(disabled.refreshAgyQuotasViaCLIIfAvailable(), "Gemini still refreshes")
+        let filtered = disabled.scan()
+        expect(filtered.agyPartnerRateLimit == nil && filtered.agyRateLimit != nil &&
+               filtered.quotaReadings.allSatisfy { $0.pool != .partner }, "local snapshot excludes disabled pool")
+        let outgoing = GistSyncService.buildLocalSnapshot(from: initial, deviceId: "local", deviceName: "local")
+        expect(outgoing.agyPartnerRateLimit == nil && outgoing.agyRateLimit != nil, "old scan cannot re-export a disabled quota")
+        peer.agyPartnerRateLimit = SyncedRateLimit(observedAtEpoch: now.timeIntervalSince1970, planType: "Pro",
+                                                    usedPercent: 96, windowMinutes: 300, resetsAtEpoch: Double(reset))
+        GistSyncService.saveCachedPeers([peer], excludingDeviceId: "local")
+        let cached = GistSyncService.loadCachedPeers(excludingDeviceId: "local")
+        expect(cached.first?.agyPartnerRateLimit == nil &&
+               GistSyncService.peerReadings(for: cached).filter { $0.pool == .partner }.map(\.percent) == [99],
+               "retain archived points without recording a disabled peer reading")
+        let merged = disabled.mergeWithPeers(localScan: initial, localDeviceId: "local", localDeviceName: "local", peers: [peer])
+        expect(merged.agyPartnerRateLimit == nil && merged.agyPartnerQuotaEstimate == nil &&
+               merged.quotaReadings.allSatisfy { $0.pool != .partner }, "block cached and incoming partner data")
+        let summary = disabled.aggregate(events, daysWindow: .d30, providerFilter: .all, search: "")
+        expect(summary.summary.totalTokens == 450, "all model usage still counts")
+        let estimate = disabled.mergeWithPeers(localScan: events, localDeviceId: "local", localDeviceName: "local", peers: [peer])
+        expect(estimate.agyQuotaEstimate?.localExactTokens == 100, "partner tokens never count against Gemini")
+        disabled.monitorPartnerQuota = true
+        expect(disabled.scan().agyPartnerRateLimit?.primary?.usedPercent == 99, "disabled period did not overwrite prior observations")
+        expect(disabled.refreshAgyQuotasViaCLIIfAvailable() &&
+               disabled.scan().agyPartnerRateLimit?.primary?.usedPercent == 75, "re-enabling resumes monitoring")
+    }
+
     static func checkQuotaBoard() {
         let cal = Formatters.calendarUTC8
         func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0) -> Date {

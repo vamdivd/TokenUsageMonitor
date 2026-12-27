@@ -14,7 +14,7 @@ struct MenuBarLabel: View {
                 .map(\.reading.window.usedPercent).max() ?? 0
         }
         return HStack(spacing: 4) {
-            Image(nsImage: Self.makeGaugeIcon(p1: peak(.codex), p2: peak(.gemini), p3: peak(.partner)))
+            Image(nsImage: Self.makeGaugeIcon(store.monitoredPools.map(peak)))
             if !title.isEmpty {
                 Text(title).monospacedDigit()
             }
@@ -25,10 +25,10 @@ struct MenuBarLabel: View {
         }
     }
 
-    /// Crisp 3-bar status bar gauge (OpenAI / Gemini / Claude&GPT): monochrome template when normal, highlights hot bars >=80% in amber/red.
-    static func makeGaugeIcon(p1: Double, p2: Double, p3: Double) -> NSImage {
-        let size = NSSize(width: 17, height: 14)
-        let vals = [p1, p2, p3].map { min(100.0, max(0.0, $0)) }
+    /// Draw one column per monitored pool, including quiet pools.
+    static func makeGaugeIcon(_ levels: [Double]) -> NSImage {
+        let size = NSSize(width: CGFloat(levels.count) * 5.6 + 0.2, height: 14)
+        let vals = levels.map { min(100.0, max(0.0, $0)) }
         let hasWarning = (vals.max() ?? 0) >= 80.0
 
         let img = NSImage(size: size, flipped: false) { _ in

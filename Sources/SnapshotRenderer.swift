@@ -79,6 +79,7 @@ enum SnapshotRenderer {
         let id = UserDefaults.standard.string(forKey: "syncDeviceId") ?? store.localDeviceId
         let peers = withPeers ? GistSyncService.loadCachedPeers(excludingDeviceId: id) : []
         store.loadSynchronously(simulatedPeers: peers)
+        render(SettingsView(store: store), width: 550, height: nil, dark: true, path: "\(outDir)/quota-settings.png")
         renderQuotaPanels(store, outDir)
         if !store.quotaGroups.isEmpty {
             render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
@@ -116,14 +117,23 @@ enum SnapshotRenderer {
 
         render(PopoverView(store: store, usage: true), width: PopoverView.width, height: nil, dark: true,
                path: "\(outDir)/popover-trend.png")
-        store.boardGooglePool = .partner
-        render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
-               width: 695, height: nil, dark: true, path: "\(outDir)/quotas-partner-small.png")
-        store.selectedTrend = QuotaSlot(pool: .partner, period: .weekly)
-        render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
-               width: 695, height: nil, dark: true, path: "\(outDir)/quotas-partner-trend-small.png")
-        store.selectedTrend = nil
-        store.preferredGooglePool = nil
+        if store.monitorPartnerQuota {
+            store.boardGooglePool = .partner
+            render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
+                   width: 695, height: nil, dark: true, path: "\(outDir)/quotas-partner-small.png")
+            store.selectedTrend = QuotaSlot(pool: .partner, period: .weekly)
+            render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
+                   width: 695, height: nil, dark: true, path: "\(outDir)/quotas-partner-trend-small.png")
+            store.historyPool = .partner
+            store.monitorPartnerQuota = false
+            render(QuotaBoard(store: store, compact: true).padding(13).background(Palette.canvas),
+                   width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/quota-gemini-only.png")
+            store.monitorPartnerQuota = true
+            store.loadSynchronously()
+            store.historyPool = .codex
+            store.selectedTrend = nil
+            store.preferredGooglePool = nil
+        }
 
         // Built-in fixture with a weekly-only Codex plan and two resets on the same date.
         let overlapping = UsageStore(autoStart: false)

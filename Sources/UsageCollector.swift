@@ -121,6 +121,14 @@ final class UsageCollectorEngine: @unchecked Sendable {
         let nestingDepth: Int
     }
 
+    // The regular scan and a background CLI poll can finish after the switch changes.
+    private let preferenceLock = NSLock()
+    private var partnerEnabled = PartnerQuotaPreference.enabled
+    var monitorPartnerQuota: Bool {
+        get { preferenceLock.withLock { partnerEnabled } }
+        set { preferenceLock.withLock { partnerEnabled = newValue } }
+    }
+
     private var diskCache: SessionCache?
     private var retryCacheWrite = false
     private var fileCache: [String: FileCacheRecord] = [:]
@@ -888,8 +896,11 @@ final class UsageCollectorEngine: @unchecked Sendable {
         if agyGeminiRL != nil || agyPartnerRL != nil {
             for file in agyByUid.values {
                 for event in file.events {
-                    if Self.isAgyPartnerModel(event.model) { partnerEvents.append(event) }
-                    else { geminiEvents.append(event) }
+                    if Self.isAgyPartnerModel(event.model) {
+                        if agyPartnerRL != nil { partnerEvents.append(event) }
+                    } else {
+                        geminiEvents.append(event)
+                    }
                 }
             }
             geminiEvents.sort { $0.timestamp < $1.timestamp }
@@ -1019,8 +1030,10 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
         maybeAppend(bucketId: "gemini-5h", snap: gemini, win: gemini?.primary)
         maybeAppend(bucketId: "gemini-weekly", snap: gemini, win: gemini?.secondary)
-        maybeAppend(bucketId: "3p-5h", snap: partner, win: partner?.primary)
-        maybeAppend(bucketId: "3p-weekly", snap: partner, win: partner?.secondary)
+        if monitorPartnerQuota {
+            maybeAppend(bucketId: "3p-5h", snap: partner, win: partner?.primary)
+            maybeAppend(bucketId: "3p-weekly", snap: partner, win: partner?.secondary)
+        }
 
         if changed {
             let cutoff = Date().addingTimeInterval(-180 * 86400)
@@ -1035,13 +1048,17 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
     private func fetchAndRecordAgyQuotas() -> (RateLimitSnapshot?, RateLimitSnapshot?, [PersistedAgyBucketPoint]) {
         let live = queryLocalAgyDaemonQuotas()
-        if live.gemini != nil || live.partner != nil {
-            let history = recordAgySnapshotsIntoHistory(gemini: live.gemini, partner: live.partner)
-            return (live.gemini, live.partner, history)
-        }
+        let includePartner = monitorPartnerQuota
+        let partner = includePartner ? live.partner : nil
+        let hasLiveData = live.gemini != nil || partner != nil
+        let stored = hasLiveData
+            ? recordAgySnapshotsIntoHistory(gemini: live.gemini, partner: partner)
+            : loadAgyQuotaHistory()
+        // Filter only the in-memory view. Keep old observations on disk for re-enabling.
+        let history = includePartner ? stored : stored.filter { !$0.bucketId.hasPrefix("3p-") }
+        if hasLiveData { return (live.gemini, partner, history) }
 
         // Fallback to last persisted buckets if Antigravity desktop client is currently closed
-        let history = loadAgyQuotaHistory()
         func reconstruct(pId: String, sId: String, limitName: String) -> RateLimitSnapshot? {
             let pLast = history.last(where: { $0.bucketId == pId })
             let sLast = history.last(where: { $0.bucketId == sId })
@@ -1102,7 +1119,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
             return false
         }
 
-        let existingPlan = loadAgyQuotaHistory().last?.planType ?? "Pro"
+        let includePartner = monitorPartnerQuota
+        let existingPlan = loadAgyQuotaHistory().last { includePartner || !$0.bucketId.hasPrefix("3p-") }?.planType ?? "Pro"
         let parsed = parseAgyQuotaGroups(groups, planType: existingPlan, now: Date())
         if parsed.gemini != nil || parsed.partner != nil {
             _ = recordAgySnapshotsIntoHistory(gemini: parsed.gemini, partner: parsed.partner)
@@ -1133,11 +1151,14 @@ final class UsageCollectorEngine: @unchecked Sendable {
         var p3p5h: RateLimitWindowInfo?
         var p3pWeek: RateLimitWindowInfo?
 
+        let includePartner = monitorPartnerQuota
         for g in groups {
             let gName = ((g["displayName"] as? String) ?? (g["name"] as? String) ?? "").lowercased()
             let buckets = (g["buckets"] as? [[String: Any]]) ?? []
             for b in buckets {
                 let bid = ((b["bucketId"] as? String) ?? (b["id"] as? String) ?? "").lowercased()
+                let isPartner = bid.hasPrefix("3p-") || gName.contains("claude") || gName.contains("gpt")
+                if isPartner && !includePartner { continue }
                 let winStr = ((b["window"] as? String) ?? "").lowercased()
                 let remNum = (b["remainingFraction"] as? NSNumber) ?? (b["remaining_fraction"] as? NSNumber)
                 let rem = remNum?.doubleValue ?? 1.0
@@ -1151,7 +1172,6 @@ final class UsageCollectorEngine: @unchecked Sendable {
                     : nil
                 let info = RateLimitWindowInfo(usedPercent: usedPct, windowMinutes: wMin, resetsAt: resetDate)
 
-                let isPartner = bid.hasPrefix("3p-") || gName.contains("claude") || gName.contains("gpt")
                 if isPartner {
                     if isWeekly { p3pWeek = info } else { p3p5h = info }
                 } else {
@@ -1281,6 +1301,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
                     let resetDate = qi["resetTime"] != nil ? parseISODate(qi["resetTime"], fallback: now.addingTimeInterval(18000)) : nil
 
                     if label.contains("claude") || label.contains("gpt") {
+                        guard monitorPartnerQuota else { continue }
                         if usedPct > partnerBestUsed {
                             partnerBestUsed = usedPct
                             partnerReset = resetDate
@@ -1635,7 +1656,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
         var peerMetas: [PeerDeviceMeta] = []
         var mergedRL = localScan.rateLimit
         var mergedAgyRL = localScan.agyRateLimit
-        var mergedPartnerRL = localScan.agyPartnerRateLimit
+        let includePartner = monitorPartnerQuota
+        var mergedPartnerRL = includePartner ? localScan.agyPartnerRateLimit : nil
 
         func decodeSyncedRL(_ srl: SyncedRateLimit, limitName: String) -> RateLimitSnapshot {
             let pWin = RateLimitWindowInfo(
@@ -1687,7 +1709,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 }
             }
             // Adopt fresher global Claude & GPT rate limit from peer if newer
-            if let p3rl = peer.agyPartnerRateLimit {
+            if includePartner, let p3rl = peer.agyPartnerRateLimit {
                 let peerObs = Date(timeIntervalSince1970: p3rl.observedAtEpoch)
                 if mergedPartnerRL == nil || peerObs > mergedPartnerRL!.observedAt {
                     mergedPartnerRL = decodeSyncedRL(p3rl, limitName: "Claude and GPT models")
@@ -1793,9 +1815,10 @@ final class UsageCollectorEngine: @unchecked Sendable {
             latestRL: mergedRL, mergedSessions: mergedSessions)
         let updatedAgyQE = reconcileWithPeers(baseQE: localScan.agyQuotaEstimate, window: mergedAgyRL?.primary, pool: .agyGemini)
         let updatedAgyWeeklyQE = reconcileWithPeers(baseQE: localScan.agyWeeklyQuotaEstimate, window: mergedAgyRL?.secondary, pool: .agyGemini)
-        let updatedPartnerQE = reconcileWithPeers(baseQE: localScan.agyPartnerQuotaEstimate, window: mergedPartnerRL?.primary, pool: .agyPartner)
-        let updatedPartnerWeeklyQE = reconcileWithPeers(baseQE: localScan.agyPartnerWeeklyEstimate, window: mergedPartnerRL?.secondary, pool: .agyPartner)
+        let updatedPartnerQE = includePartner ? reconcileWithPeers(baseQE: localScan.agyPartnerQuotaEstimate, window: mergedPartnerRL?.primary, pool: .agyPartner) : nil
+        let updatedPartnerWeeklyQE = includePartner ? reconcileWithPeers(baseQE: localScan.agyPartnerWeeklyEstimate, window: mergedPartnerRL?.secondary, pool: .agyPartner) : nil
 
+        let observations = localScan.quotaReadings + GistSyncService.peerReadings(for: peers.filter { $0.deviceId != localDeviceId })
         return ScanResult(
             sessions: mergedSessions,
             peerMetas: peerMetas,
@@ -1808,7 +1831,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
             agyPartnerQuotaEstimate: updatedPartnerQE,
             agyPartnerWeeklyEstimate: updatedPartnerWeeklyQE,
             elapsedMs: localScan.elapsedMs,
-            quotaReadings: localScan.quotaReadings + GistSyncService.peerReadings(for: peers.filter { $0.deviceId != localDeviceId }),
+            quotaReadings: includePartner ? observations : observations.filter { $0.pool != .partner },
             statistics: localScan.statistics
         )
     }

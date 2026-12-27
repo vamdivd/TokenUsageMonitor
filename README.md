@@ -2,6 +2,14 @@
 
 原生 SwiftUI + Swift Charts macOS 菜单栏与桌面应用，支持统一监控 **OpenAI（Codex 含历史归档）** 与 **Google（Antigravity 桌面端 + CLI）** 的本机及多机共享 Token 消耗、账号额度周期与会话上下文诊断。
 
+## v1.12.1 · 可选的 Antigravity 共享额度监控
+
+在「设置 → 通用 → Antigravity」中切换「监控 Claude & GPT 共享额度」。开关只在本机生效，首次使用保留原有的开启状态。
+
+- 关闭后，菜单栏、双弧、重置日历、趋势、历史和各类额度提醒均排除该共享池。自动关注仍会比较 Codex 和 Gemini。
+- Antigravity 的同一次请求会返回多组额度。关闭后，本机忽略 Claude & GPT 的读数，停止追加或上传这组额度，也不会因其他设备的读数再次显示它。旧记录继续遵循原有保留期限，重新开启后可以查看。
+- 各模型的 Token 统计和用量同步保持不变。Antigravity 内的 Claude 和 GPT 用量不会计入 Gemini 额度。OpenAI 的 Codex 额度独立监控。
+
 ## v1.12.0 · 额度消耗趋势与提醒
 
 默认展示双弧和周重置日历。主窗口与菜单栏使用同一组额度读数，图表以北京时间显示。

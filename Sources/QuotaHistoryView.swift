@@ -64,7 +64,7 @@ struct QuotaHistoryPage: View {
     private var filters: some View {
         HStack(spacing: 14) {
             Picker("额度池", selection: $store.historyPool) {
-                ForEach(QuotaPool.allCases) { Text($0.name).tag($0) }
+                ForEach(store.monitoredPools) { Text($0.name).tag($0) }
             }
             Picker("周期", selection: $store.historyPeriod) {
                 ForEach(QuotaPeriod.allCases) { Text($0.name).tag($0) }

@@ -46,6 +46,16 @@ struct SettingsView: View {
                     ForEach(DockVisibilityMode.allCases) { Text($0.label).tag($0) }
                 }
             }
+            Section {
+                Toggle("监控 Claude & GPT 共享额度", isOn: $store.monitorPartnerQuota)
+                    .toggleStyle(.switch)
+            } header: {
+                Text("Antigravity")
+            } footer: {
+                Text("仅在这台 Mac 生效。关闭后停止采集和提醒，保留历史记录。Gemini 额度和各模型的 Token 统计不受影响。")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+
             Section("快捷键与通知") {
                 Toggle("按 ⌥⌘T 显示或隐藏主窗口", isOn: $store.globalHotkeyEnabled)
                     .toggleStyle(.switch)

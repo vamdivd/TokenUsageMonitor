@@ -18,7 +18,35 @@ final class UsageStore: ObservableObject {
     @Published private(set) var quotaTraces: [QuotaSlot: QuotaTrace] = [:]
     @Published var selectedTrend: QuotaSlot?
 
+    @Published var monitorPartnerQuota = PartnerQuotaPreference.enabled {
+        didSet {
+            guard monitorPartnerQuota != oldValue else { return }
+            if liveMode { PartnerQuotaPreference.enabled = monitorPartnerQuota }
+            engine.monitorPartnerQuota = monitorPartnerQuota
+            quotaPreferenceRevision &+= 1
+            mergeRevision &+= 1
+            if !monitorPartnerQuota {
+                // Remove disabled selections and warnings immediately, even during a scan.
+                if preferredGooglePool == .partner { preferredGooglePool = nil }
+                let hasGemini = overview?.agyRateLimit != nil
+                if let slot = selectedTrend, slot.pool == .partner {
+                    selectedTrend = hasGemini ? QuotaSlot(pool: .gemini, period: slot.period) : nil
+                }
+                if historyPool == .partner { historyPool = hasGemini ? .gemini : .codex }
+                quotaCycles.removeAll { $0.pool == .partner }
+                quotaTraces = quotaTraces.filter { $0.key.pool != .partner }
+                progressSignals.removeAll { $0.cycle.pool == .partner }
+            }
+            if liveMode { refresh() }
+        }
+    }
+
+    var monitoredPools: [QuotaPool] {
+        QuotaPool.allCases.filter { monitorPartnerQuota || $0 != .partner }
+    }
+
     func showTrend(_ slot: QuotaSlot, openWindow: Bool = false) {
+        guard monitoredPools.contains(slot.pool) else { return }
         if slot.pool != .codex, boardGooglePool != slot.pool { boardGooglePool = slot.pool }
         selectedTrend = slot
         if openWindow {
@@ -42,11 +70,12 @@ final class UsageStore: ObservableObject {
     @Published var selectedCycleID: String?
     var quotaGroups: [QuotaGroup] {
         guard let overview else { return [] }
-        return QuotaGroup.available(overview, cycles: quotaCycles)
+        return QuotaGroup.available(overview, cycles: quotaCycles).filter { monitorPartnerQuota || $0.pool != .partner }
     }
     var visibleCycles: [QuotaCycle] {
         quotaCycles.filter { $0.pool == historyPool && $0.period == historyPeriod }
     }
+    private var quotaPreferenceRevision = 0
     private var mergeRevision = 0
     private var filterRevision = 0
     private var pendingSync = false
@@ -469,6 +498,7 @@ final class UsageStore: ObservableObject {
     }
 
     func showQuota(_ pool: QuotaPool, window: RateLimitWindowInfo, openWindow: Bool = false) {
+        guard monitoredPools.contains(pool) else { return }
         let cycle = QuotaHistory.current(in: quotaCycles, pool: pool, window: window)
         historyPool = pool
         if let period = QuotaPeriod(rawValue: window.windowMinutes) { historyPeriod = period }
@@ -480,13 +510,18 @@ final class UsageStore: ObservableObject {
     func refresh(force: Bool = false) {
         guard !isRefreshing, !isSystemSleeping || force else { return }
         isRefreshing = true
+        let preferenceRevision = quotaPreferenceRevision
         let eng = engine
         worker.async { [weak self] in
             let raw = eng.scan(forceReloadAll: force)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.rawLocalScan = raw
                 self.isRefreshing = false
+                guard preferenceRevision == self.quotaPreferenceRevision else {
+                    self.refresh(force: force)
+                    return
+                }
+                self.rawLocalScan = raw
                 self.rebuildMergedScanAndAggregate()
                 if self.pendingSync {
                     self.pendingSync = false
@@ -869,12 +904,14 @@ final class UsageStore: ObservableObject {
 
     private func localSnapshotForSync() async -> DeviceSyncSnapshot {
         let raw = rawLocalScan, eng = engine, id = localDeviceId, name = localDeviceName
-        return await withCheckedContinuation { continuation in
+        var result: DeviceSyncSnapshot = await withCheckedContinuation { continuation in
             worker.async {
                 let snapshot = GistSyncService.buildLocalSnapshot(from: raw ?? eng.scan(), deviceId: id, deviceName: name)
                 continuation.resume(returning: snapshot)
             }
         }
+        if !monitorPartnerQuota { result.agyPartnerRateLimit = nil }
+        return result
     }
 
     private func scheduleSearch() {
@@ -1347,6 +1384,7 @@ final class UsageStore: ObservableObject {
     }
 
     func openProgress(pool: QuotaPool, period: QuotaPeriod, reset: Date, openWindow: Bool) {
+        guard monitoredPools.contains(pool) else { return }
         historyPool = pool
         historyPeriod = period
         selectedCycleID = visibleCycles.first { abs($0.reset.timeIntervalSince(reset)) <= 60 }?.id

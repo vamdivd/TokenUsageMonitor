@@ -35,6 +35,15 @@ enum DaysWindow: Int, CaseIterable, Identifiable {
     }
 }
 
+/// Local to this Mac. Existing installations keep their previous behavior until changed.
+enum PartnerQuotaPreference {
+    static let key = "monitorAntigravityPartnerQuota"
+    static var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+}
+
 enum MenuBarDisplayStyle: String, CaseIterable, Identifiable {
     case compactGauge = "compact_gauge"
     case todayAndTripleQuota = "today_and_triple_quota"
@@ -56,7 +65,7 @@ enum MenuBarDisplayStyle: String, CaseIterable, Identifiable {
         case .dualQuotaOnly: return "仅 OpenAI / Google 峰值额度"
         case .todayOnly: return "仅今日用量"
         case .quotaOnly: return "仅 OpenAI 额度"
-        case .iconOnly: return "仅动态三柱图标"
+        case .iconOnly: return "仅动态额度图标"
         }
     }
 }

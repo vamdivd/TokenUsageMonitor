@@ -395,6 +395,7 @@ import SQLite3
         try checkCacheRecovery()
         try checkSpeedLogs()
         try await checkSync()
+        try checkPartnerToggle()
         try await checkUpdates()
         try checkSwap()
         print("Swift: \(checked) checks passed")

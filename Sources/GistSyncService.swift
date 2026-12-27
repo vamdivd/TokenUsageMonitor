@@ -214,7 +214,8 @@ final class GistSyncService: @unchecked Sendable {
     static func buildLocalSnapshot(
         from localScan: ScanResult,
         deviceId: String,
-        deviceName: String
+        deviceName: String,
+        monitorPartnerQuota: Bool = PartnerQuotaPreference.enabled
     ) -> DeviceSyncSnapshot {
         var syncedSessions: [SyncedSessionSummary] = []
         syncedSessions.reserveCapacity(localScan.sessions.count)
@@ -321,7 +322,7 @@ final class GistSyncService: @unchecked Sendable {
             exportedAtEpoch: Date().timeIntervalSince1970,
             rateLimit: encodeSyncedRL(localScan.rateLimit),
             agyRateLimit: encodeSyncedRL(localScan.agyRateLimit),
-            agyPartnerRateLimit: encodeSyncedRL(localScan.agyPartnerRateLimit),
+            agyPartnerRateLimit: monitorPartnerQuota ? encodeSyncedRL(localScan.agyPartnerRateLimit) : nil,
             sessions: syncedSessions
         )
     }
@@ -379,13 +380,16 @@ final class GistSyncService: @unchecked Sendable {
         return Array(Set(readings.filter { $0.timestamp >= cutoff }))
     }
 
-    static func saveCachedPeers(_ peers: [DeviceSyncSnapshot], excludingDeviceId localId: String) {
+    static func saveCachedPeers(_ peers: [DeviceSyncSnapshot], excludingDeviceId localId: String,
+                                monitorPartnerQuota: Bool = PartnerQuotaPreference.enabled) {
         let fm = FileManager.default
         let dir = peersCacheDir
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         var retained: Set<String> = []
-        for peer in peers where peer.deviceId != localId {
+        for var peer in peers where peer.deviceId != localId {
+            // Keep archived observations, but do not append a new disabled pool reading.
+            if !monitorPartnerQuota { peer.agyPartnerRateLimit = nil }
             let safe = sanitizeDeviceId(peer.deviceId)
             let url = dir.appendingPathComponent("\(safe).json")
             let historyURL = readingsURL(for: peer)
