@@ -40,9 +40,11 @@ jobs:
           python3 scripts/github_release.py prepare "$RELEASE_TAG"
           swiftc --version
 
-      - name: 打包并验证通用 DMG
+      - name: 并行编译两个架构并生成通用 DMG
+        run: bash scripts/package_dmg.sh --no-install
+
+      - name: 校验版本、架构、签名和磁盘映像
         run: |
-          bash scripts/package_dmg.sh --no-install
           app="$PWD/dist/TokenUsageMonitor.app"
           image="$PWD/dist/TokenUsageMonitor-${RELEASE_TAG#v}-Universal.dmg"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${RELEASE_TAG#v}"
@@ -51,7 +53,11 @@ jobs:
           codesign --verify --deep --strict --all-architectures "$app"
           hdiutil verify "$image"
           python3 scripts/github_release.py verify "$RELEASE_TAG"
-          bash scripts/test.sh "$app" "$image"
+
+      - name: 运行 Swift 和 Python 测试并模拟升级
+        run: |
+          bash scripts/test.sh "$PWD/dist/TokenUsageMonitor.app" \
+            "$PWD/dist/TokenUsageMonitor-${RELEASE_TAG#v}-Universal.dmg"
 
       - name: 保存通过测试的安装包和校验文件
         id: upload

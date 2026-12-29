@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/build_common.sh"
-build_architecture arm64 "$WORK_DIR/arm64"
-build_architecture x86_64 "$WORK_DIR/x86_64"
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    # Each compiler has a separate output. Wait for both before lipo or cleanup.
+    build_architecture arm64 "$WORK_DIR/arm64" &
+    arm_pid=$!
+    build_architecture x86_64 "$WORK_DIR/x86_64" &
+    intel_pid=$!
+    build_status=0
+    wait "$arm_pid" || build_status=$?
+    wait "$intel_pid" || build_status=$?
+    if [[ "$build_status" != 0 ]]; then exit "$build_status"; fi
+else
+    build_architecture arm64 "$WORK_DIR/arm64"
+    build_architecture x86_64 "$WORK_DIR/x86_64"
+fi
 lipo -create "$WORK_DIR/arm64" "$WORK_DIR/x86_64" -output "$BINARY"
 sign_bundle
 
