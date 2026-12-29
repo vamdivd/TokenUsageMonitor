@@ -268,19 +268,12 @@ enum SnapshotRenderer {
         render(SettingsView(store: multiStore, previewConnected: true, initial: .sync), width: 550, height: nil, dark: true, path: "\(outDir)/settings-connected-dark.png")
         render(DashboardView(store: multiStore), width: 1220, height: 820, dark: true, path: "\(outDir)/window-multidevice-dark.png")
 
-        // Preview in-app one-click self-update banner in menu bar popover
-        multiStore.availableUpdate = ReleaseManifest(
-            schemaVersion: 1,
-            version: AppUpdater.currentVersion,
-            build: AppUpdater.currentBuild + 1,
-            releaseGistId: "abc",
-            sha256: String(repeating: "a", count: 64),
-            zipSizeBytes: 3_180_000,
-            chunkCount: 5,
-            publishedAtEpoch: nowEp,
-            publishedBy: "MacBook Pro",
-            notes: "新增更新提示条 · 点右侧按钮自动校验 SHA-256 并热替换重启"
-        )
+        // Preview a verified download without any network or filesystem side effects.
+        multiStore.availableUpdate = GitHubRelease(version: "1.17.0", assetID: 1, size: 5_000_000,
+                                                  sha256: String(repeating: "a", count: 64))
+        multiStore.updateStatusText = "v1.17.0 已下载并通过校验"
+        render(SettingsView(store: multiStore, initial: .sync), width: 550, height: nil, dark: false,
+               path: "\(outDir)/settings-release.png")
         render(PopoverView(store: multiStore), width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/popover-update-dark.png")
         exit(0)
     }

@@ -295,12 +295,13 @@ final class UsageStore: ObservableObject {
     @Published var gistStatusIsError = false
     @Published var syncedPeerCount: Int = 0
 
-    // MARK: Private Gist In-App Self-Update State
-    @Published var latestReleaseManifest: ReleaseManifest?
-    @Published var availableUpdate: ReleaseManifest?
+    // MARK: Public GitHub Releases (independent of the private sync ledger)
+    private let updater = AppUpdater()
+    private var releaseTimer: Timer?
+    private var lastUpdateCheck: Date?
+    @Published var availableUpdate: GitHubRelease?
     @Published var isCheckingUpdate = false
     @Published var isUpdatingApp = false
-    @Published var isPublishingUpdate = false
     @Published var updateStatusText: String = ""
     @Published var updateStatusIsError = false
     @Published var upgradedToastVersion: String? = nil
@@ -413,6 +414,7 @@ final class UsageStore: ObservableObject {
             refresh()
             restartTimer()
             startCodexTimer()
+            scheduleReleaseCheck()
             startGistTimer()
             startAgyCliQuotaTimer()
             registerAppActivationObserver()
@@ -481,6 +483,7 @@ final class UsageStore: ObservableObject {
                 self.isSystemSleeping = true
                 self.timer?.invalidate()
                 self.codexTimer?.invalidate()
+                self.releaseTimer?.invalidate()
                 self.gistTimer?.invalidate()
                 self.agyCliTimer?.invalidate()
             }
@@ -491,6 +494,7 @@ final class UsageStore: ObservableObject {
                 self.isSystemSleeping = false
                 self.restartTimer()
                 self.startCodexTimer()
+                self.scheduleReleaseCheck()
                 self.startGistTimer()
                 self.startAgyCliQuotaTimer()
                 self.refresh(force: false)
@@ -1268,14 +1272,13 @@ final class UsageStore: ObservableObject {
             do {
                 let localSnap = await localSnapshotForSync()
                 let revision = quotaPreferenceRevision
-                let res = try await GistSyncService.syncWithGistAndReadManifest(token: tok, gistId: gid,
+                let res = try await GistSyncService.syncWithGist(token: tok, gistId: gid,
                     localSnapshot: localSnap, partnerChange: PartnerQuotaPreference.change(for: gid))
                 guard self.gistId == gid, self.githubToken == tok, !syncWasEnabled || self.gistSyncEnabled else { return }
                 self.applyPartnerChange(res.partnerChange, revision: revision)
                 let peers = res.peers
                 self.cachedPeers = peers
                 self.syncedPeerCount = peers.count
-                self.applyFetchedManifest(res.manifest)
                 if let cloudDir = res.directory {
                     var mergedAliases = cloudDir.aliases
                     for (k, v) in self.deviceAliases where mergedAliases[k] == nil {
@@ -1301,133 +1304,90 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    // MARK: In-App Direct Self-Update & Cloud Release Actions
+    // MARK: Public Release checks
 
-    func applyFetchedManifest(_ manifest: ReleaseManifest?) {
-        latestReleaseManifest = manifest
-        if let m = manifest, AppUpdater.isRemoteNewer(m) {
-            availableUpdate = m
-        } else {
-            availableUpdate = nil
+    private func scheduleReleaseCheck() {
+        releaseTimer?.invalidate()
+        guard liveMode, !isSystemSleeping, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        // On wake, avoid checking again after a very short sleep.
+        if lastUpdateCheck.map({ Date().timeIntervalSince($0) >= 300 }) ?? true { checkForUpdatesNow() }
+        releaseTimer = Timer.scheduledTimer(withTimeInterval: AppUpdater.interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkForUpdatesNow() }
         }
     }
 
     func checkForUpdatesNow() {
-        guard !isCheckingUpdate, !isUpdatingApp else { return }
-        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let gid = GistSyncService.normalizeGistId(gistId)
-        guard !tok.isEmpty, !gid.isEmpty else {
-            updateStatusIsError = true
-            updateStatusText = "请先完成上方 GitHub 一键连接后再检查在线更新"
-            return
-        }
+        guard !isCheckingUpdate, !isUpdatingApp, !isSystemSleeping else { return }
         isCheckingUpdate = true
+        lastUpdateCheck = Date()
         updateStatusIsError = false
-        updateStatusText = "正在检查私密更新通道…"
-
+        updateStatusText = "正在检查 GitHub 正式版…"
         Task {
+            defer { isCheckingUpdate = false }
             do {
-                let manifest = try await GistSyncService.fetchReleaseManifestOnly(token: tok, gistId: gid)
-                self.applyFetchedManifest(manifest)
-                self.updateStatusIsError = false
-                if let upd = self.availableUpdate {
-                    self.updateStatusText = "发现新版本 v\(upd.version)，点击「一键升级并重启」即可自动完成更新"
+                let ready = try await updater.prepare(alreadyReady: availableUpdate) { [weak self] message in
+                    await self?.showUpdateStage(message)
+                }
+                availableUpdate = ready
+                if let ready {
+                    updateStatusText = "v\(ready.version) 已下载并通过校验"
+                    notifyUpdateReady(ready)
                 } else {
-                    self.updateStatusText = "当前已是最新版本 v\(AppUpdater.currentVersion) (Build \(AppUpdater.currentBuild))"
+                    updateStatusText = "当前已是最新版本"
                 }
             } catch {
-                self.updateStatusIsError = true
-                self.updateStatusText = error.localizedDescription
+                availableUpdate = nil
+                updateStatusIsError = true
+                updateStatusText = error.localizedDescription
             }
-            self.isCheckingUpdate = false
+        }
+    }
+
+    private func showUpdateStage(_ message: String) {
+        availableUpdate = nil
+        updateStatusText = message
+    }
+
+    // A notification opens the dashboard. Only an explicit restart button may install.
+    private func notifyUpdateReady(_ release: GitHubRelease) {
+        let key = "lastReadyReleaseDigest"
+        guard canUseUserNotifications, UserDefaults.standard.string(forKey: key) != release.sha256 else { return }
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let status = await center.notificationSettings().authorizationStatus
+            guard status == .authorized || status == .provisional, availableUpdate == release else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Token 用量监控 v\(release.version) 已就绪"
+            content.body = "安装包已通过校验，可在菜单栏或主窗口点击「重启安装」。"
+            do {
+                try await center.add(UNNotificationRequest(identifier: "public-release-ready", content: content, trigger: nil))
+                UserDefaults.standard.set(release.sha256, forKey: key)
+            } catch {
+                // The in-app prompt is always available even without system notifications.
+            }
         }
     }
 
     func installAvailableUpdate() {
-        guard !isUpdatingApp, !isPublishingUpdate, availableUpdate != nil else { return }
-        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !tok.isEmpty else {
-            updateStatusIsError = true
-            updateStatusText = AppUpdateError.missingToken.localizedDescription
-            return
-        }
-        let gid = GistSyncService.normalizeGistId(gistId)
+        guard liveMode, !isCheckingUpdate, !isUpdatingApp, let release = availableUpdate else { return }
         isUpdatingApp = true
         updateStatusIsError = false
-        updateStatusText = "正在校验云端最新清单…"
-
+        updateStatusText = "正在复核版本和安装包…"
         Task {
             do {
-                let stageReporter: @Sendable (String) -> Void = { stageMsg in
-                    Task { @MainActor in
-                        guard self.isUpdatingApp else { return }
-                        self.updateStatusIsError = false
-                        self.updateStatusText = stageMsg
+                try await updater.install(release)
+            } catch {
+                isUpdatingApp = false
+                if let issue = error as? AppUpdateError {
+                    switch issue {
+                    case .changedRelease, .checksumMismatch, .invalidRelease, .missingAsset, .unexpectedBundle, .signatureInvalid:
+                        availableUpdate = nil
+                    default: break
                     }
                 }
-                for attempt in 0...1 {
-                    let fresh = try await GistSyncService.fetchReleaseManifestOnly(token: tok, gistId: gid)
-                    self.applyFetchedManifest(fresh)
-                    guard let fresh else { throw AppUpdateError.invalidManifest }
-                    guard AppUpdater.isRemoteNewer(fresh) else {
-                        self.updateStatusText = "当前已是最新版本 v\(AppUpdater.currentVersion)"
-                        self.isUpdatingApp = false
-                        return
-                    }
-                    do {
-                        try await AppUpdater.downloadVerifyAndInstall(manifest: fresh, token: tok, onStage: stageReporter)
-                        return
-                    } catch AppUpdateError.checksumMismatch where attempt == 0 {
-                        self.updateStatusText = "安装包摘要不匹配，正在重新获取清单…"
-                        try await Task.sleep(nanoseconds: 1_500_000_000)
-                    }
-                }
-            } catch {
-                self.updateStatusIsError = true
-                self.updateStatusText = error.localizedDescription
-                self.isUpdatingApp = false
+                updateStatusIsError = true
+                updateStatusText = error.localizedDescription
             }
-        }
-    }
-
-    func publishCurrentAppToOtherDevices() {
-        guard !isPublishingUpdate, !isUpdatingApp else { return }
-        let tok = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let gid = GistSyncService.normalizeGistId(gistId)
-        guard !tok.isEmpty, !gid.isEmpty else {
-            updateStatusIsError = true
-            updateStatusText = "请先绑定 GitHub 同步账本后再推送版本"
-            return
-        }
-        isPublishingUpdate = true
-        updateStatusIsError = false
-        updateStatusText = "正在准备推送本机版本 v\(AppUpdater.currentVersion)…"
-        let existingRelId = latestReleaseManifest?.releaseGistId
-        let devName = localDeviceName
-
-        Task {
-            do {
-                let published = try await AppUpdater.publishCurrentBundleToGistChannel(
-                    token: tok,
-                    syncGistId: gid,
-                    existingReleaseGistId: existingRelId,
-                    deviceName: devName,
-                    notes: "Token 用量监控 v\(AppUpdater.currentVersion) 在线升级包",
-                    onStage: { stageMsg in
-                        Task { @MainActor in
-                            self.updateStatusIsError = false
-                            self.updateStatusText = stageMsg
-                        }
-                    }
-                )
-                self.applyFetchedManifest(published)
-                self.updateStatusIsError = false
-                self.updateStatusText = "已推送 v\(published.version) 至私密更新通道，其他 Mac 将自动提示一键升级"
-            } catch {
-                self.updateStatusIsError = true
-                self.updateStatusText = error.localizedDescription
-            }
-            self.isPublishingUpdate = false
         }
     }
 

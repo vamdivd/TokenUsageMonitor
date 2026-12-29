@@ -355,19 +355,6 @@ struct SyncedRateLimit: Codable, Equatable {
     var secondaryObservedAtEpoch: Double? = nil
 }
 
-struct ReleaseManifest: Codable, Equatable {
-    let schemaVersion: Int
-    let version: String
-    let build: Int
-    let releaseGistId: String
-    let sha256: String
-    let zipSizeBytes: Int
-    let chunkCount: Int
-    let publishedAtEpoch: Double
-    var publishedBy: String? = nil
-    var notes: String? = nil
-}
-
 struct DeviceSyncSnapshot: Codable {
     let schemaVersion: Int
     let deviceId: String

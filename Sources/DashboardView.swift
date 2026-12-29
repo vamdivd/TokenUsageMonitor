@@ -234,7 +234,7 @@ struct SidebarView: View {
                             }
                             Text(store.isUpdatingApp
                                  ? "正在升级 v\(upd.version)…"
-                                 : (store.updateStatusIsError ? "升级失败 · 点击重试" : "新版本 v\(upd.version) · 一键升级"))
+                                 : (store.updateStatusIsError ? "重试重启安装" : "v\(upd.version) 已就绪 · 重启安装"))
                                 .font(.system(size: 11, weight: .semibold))
                                 .lineLimit(1)
                             Spacer(minLength: 2)
@@ -243,7 +243,7 @@ struct SidebarView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(store.isUpdatingApp)
+                    .disabled(store.isUpdatingApp || store.isCheckingUpdate)
 
                     if (store.isUpdatingApp || store.updateStatusIsError) && !store.updateStatusText.isEmpty {
                         Text(store.updateStatusText)

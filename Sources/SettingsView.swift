@@ -104,6 +104,34 @@ struct SettingsView: View {
 
     private var sync: some View {
         Form {
+            Section {
+                LabeledContent("当前版本  v\(AppUpdater.currentVersion)") {
+                    if store.isCheckingUpdate || store.isUpdatingApp {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("检查更新") { store.checkForUpdatesNow() }
+                        .disabled(store.isCheckingUpdate || store.isUpdatingApp)
+                    if let ready = store.availableUpdate {
+                        Button(store.isUpdatingApp ? "正在安装…" : "重启安装 v\(ready.version)") {
+                            store.installAvailableUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.isCheckingUpdate || store.isUpdatingApp)
+                    }
+                }
+                if !store.updateStatusText.isEmpty {
+                    Label(store.updateStatusText, systemImage: store.updateStatusIsError
+                          ? "exclamationmark.triangle" : (store.availableUpdate == nil ? "info.circle" : "checkmark.seal"))
+                        .font(.callout)
+                        .foregroundStyle(store.updateStatusIsError ? Color(nsColor: .systemRed) : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } header: {
+                Text("在线升级")
+            } footer: {
+                Text("每 30 分钟检查 GitHub 正式版，自动下载并校验。点击「重启安装」后才会更新，无需登录。")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
             if store.isGitHubConnected || previewConnected {
                 connectedSyncSection
             } else {
@@ -344,60 +372,6 @@ struct SettingsView: View {
                     store.copyRemoteSyncSetupCommand()
                 }
                 .controlSize(.small)
-            }
-
-            LabeledContent("在线升级") {
-                VStack(alignment: .trailing, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Text("当前 v\(AppUpdater.currentVersion)")
-                            .font(.system(size: 11.5))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-
-                        if let upd = store.availableUpdate {
-                            Button {
-                                store.checkForUpdatesNow()
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .controlSize(.small)
-                            .disabled(store.isCheckingUpdate || store.isUpdatingApp)
-                            .help("重新拉取云端最新清单")
-
-                            Button(store.isUpdatingApp ? "正在升级…" : "一键升级至 v\(upd.version) 并重启") {
-                                store.installAvailableUpdate()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(store.isUpdatingApp)
-                        } else {
-                            let cloudAlreadyCurrent = store.latestReleaseManifest.map {
-                                $0.version == AppUpdater.currentVersion && $0.build >= AppUpdater.currentBuild
-                            } ?? false
-
-                            Button(store.isCheckingUpdate ? "检查中…" : "检查更新") {
-                                store.checkForUpdatesNow()
-                            }
-                            .controlSize(.small)
-                            .disabled(store.isCheckingUpdate || store.isPublishingUpdate)
-
-                            Button(store.isPublishingUpdate
-                                   ? "推送中…"
-                                   : (cloudAlreadyCurrent ? "重新发布" : "发布本机版本")) {
-                                store.publishCurrentAppToOtherDevices()
-                            }
-                            .controlSize(.small)
-                            .disabled(store.isPublishingUpdate || store.isCheckingUpdate)
-                        }
-                    }
-
-                    if !store.updateStatusText.isEmpty {
-                        Text(store.updateStatusText)
-                            .font(.system(size: 11))
-                            .foregroundStyle(store.updateStatusIsError ? Color(nsColor: .systemRed) : .secondary)
-                            .multilineTextAlignment(.trailing)
-                    }
-                }
             }
         } header: {
             Text("多机同步")

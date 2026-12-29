@@ -26,5 +26,6 @@ else
         -format UDZO "$WORK_DIR/$DMG_NAME" >/dev/null
 fi
 mv -f "$WORK_DIR/$DMG_NAME" "$DIST_DIR/"
+(cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME" > SHA256SUMS.txt)
 echo "打包完成  $DIST_DIR/$DMG_NAME"
 install_if_requested

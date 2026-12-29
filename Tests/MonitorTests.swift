@@ -351,7 +351,7 @@ import SQLite3
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         func sync() async throws {
-            _ = try await GistSyncService.syncWithGistAndReadManifest(token: "test", gistId: "abc",
+            _ = try await GistSyncService.syncWithGist(token: "test", gistId: "abc",
                                                                        localSnapshot: local, session: session)
         }
         do { try await sync(); fatalError("public Gist accepted") } catch GistSyncError.notPrivate {}
@@ -370,7 +370,7 @@ import SQLite3
             return String(decoding: try JSONEncoder().encode(snap), as: UTF8.self)
         }
         StubProtocol.local = try previous(60)
-        let refreshed = try await GistSyncService.syncWithGistAndReadManifest(token: "test", gistId: "abc",
+        let refreshed = try await GistSyncService.syncWithGist(token: "test", gistId: "abc",
                                                                               localSnapshot: local, session: session)
         expect(StubProtocol.patches == 2 && refreshed.peers.first?.deviceId == "peer", "unchanged uses GET only")
         StubProtocol.local = try previous(3600)
@@ -426,15 +426,17 @@ import SQLite3
         peer.agyRateLimit = reading
         peer.agyPartnerRateLimit = reading
         let dir = DeviceDirectoryConfig(aliases: ["peer": "Other"])
-        let release = ReleaseManifest(schemaVersion: 1, version: "1.13.0", build: 19, releaseGistId: "abb",
-            sha256: String(repeating: "a", count: 64), zipSizeBytes: 3, chunkCount: 1, publishedAtEpoch: 1)
+        let legacyKey = "01-release-manifest.json"
+        let legacyRelease = ["content": #"{"schemaVersion":1,"version":"1.15.0","build":22}"#]
         StubProtocol.ledger = [localKey: try file(local), peerKey: try file(peer),
-            GistSyncService.deviceDirectoryFilename: try file(dir), AppUpdater.manifestFilename: try file(release)]
+            GistSyncService.deviceDirectoryFilename: try file(dir), legacyKey: legacyRelease]
         func sync(_ choice: PartnerQuotaChange?) async throws -> PartnerQuotaChange? {
             StubProtocol.edits = []
-            let result = try await GistSyncService.syncWithGistAndReadManifest(token: "test", gistId: ledger,
+            let result = try await GistSyncService.syncWithGist(token: "test", gistId: ledger,
                 localSnapshot: local, partnerChange: choice, session: session)
-            expect(result.directory == dir && result.manifest == release, "preserve aliases and app updates")
+            expect(result.directory == dir && !StubProtocol.edits.contains(legacyKey) &&
+                   StubProtocol.ledger?[legacyKey]?["content"] as? String == legacyRelease["content"],
+                   "preserve aliases and leave older clients' update file untouched")
             if result.partnerChange?.enabled == false {
                 expect(result.peers.first?.agyPartnerRateLimit == nil && result.peers.first?.agyRateLimit == reading,
                        "filter partner readings from older peers before caching")

@@ -515,7 +515,7 @@ final class GistSyncService: @unchecked Sendable {
 
         // 3. Reuse discovered Gist or create a fresh secret Gist
         if !targetGistId.isEmpty {
-            let result = try await syncWithGistAndReadManifest(token: cleanToken, gistId: targetGistId,
+            let result = try await syncWithGist(token: cleanToken, gistId: targetGistId,
                 localSnapshot: localSnapshot, partnerChange: PartnerQuotaPreference.change(for: targetGistId))
             return (username, targetGistId, result.peers, false, result.partnerChange)
         } else {
@@ -628,7 +628,7 @@ final class GistSyncService: @unchecked Sendable {
         return change
     }
 
-    /// Push local snapshot via atomic per-filename PATCH and pull all peer device snapshots + release manifest from the same Gist.
+    /// Push local snapshot via atomic per-filename PATCH and pull all peer device snapshots from the same Gist.
     static func privateSyncTarget(token cleanToken: String, gistId cleanId: String,
                                   session: URLSession = .shared) async throws -> (URL, [String: Any]) {
         guard !cleanToken.isEmpty else { throw GistSyncError.missingToken }
@@ -650,13 +650,13 @@ final class GistSyncService: @unchecked Sendable {
         return (url, target)
     }
 
-    static func syncWithGistAndReadManifest(
+    static func syncWithGist(
         token: String,
         gistId: String,
         localSnapshot: DeviceSyncSnapshot,
         partnerChange: PartnerQuotaChange? = nil,
         session: URLSession = .shared
-    ) async throws -> (peers: [DeviceSyncSnapshot], manifest: ReleaseManifest?, directory: DeviceDirectoryConfig?,
+    ) async throws -> (peers: [DeviceSyncSnapshot], directory: DeviceDirectoryConfig?,
                        partnerChange: PartnerQuotaChange?) {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanId = normalizeGistId(gistId)
@@ -688,7 +688,7 @@ final class GistSyncService: @unchecked Sendable {
         }
         let filesDict: [String: [String: Any]]
         // Reuse the preflight GET when only the export time changed. Other devices,
-        // aliases and update notifications must still be processed on every poll.
+        // aliases and shared preferences must still be processed on every poll.
         if edits.isEmpty {
             filesDict = currentFiles
         } else {
@@ -713,14 +713,7 @@ final class GistSyncService: @unchecked Sendable {
 
         let includePartner = resolved?.enabled ?? PartnerQuotaPreference.enabled
         var peers: [DeviceSyncSnapshot] = []
-        var releaseManifest: ReleaseManifest?
         var deviceDirectory: DeviceDirectoryConfig?
-
-        if let mMeta = filesDict[AppUpdater.manifestFilename],
-           let mContent = mMeta["content"] as? String,
-           let mData = mContent.data(using: .utf8) {
-            releaseManifest = try? decoder.decode(ReleaseManifest.self, from: mData)
-        }
 
         if let dMeta = filesDict[deviceDirectoryFilename],
            let dContent = dMeta["content"] as? String,
@@ -752,7 +745,7 @@ final class GistSyncService: @unchecked Sendable {
         }
 
         saveCachedPeers(peers, excludingDeviceId: localSnapshot.deviceId, monitorPartnerQuota: includePartner)
-        return (peers, releaseManifest, deviceDirectory, resolved)
+        return (peers, deviceDirectory, resolved)
     }
 
     static func patchDeviceDirectory(
@@ -808,20 +801,6 @@ final class GistSyncService: @unchecked Sendable {
         let cachedURL = peersCacheDir.appendingPathComponent("\(safe).json")
         try? FileManager.default.removeItem(at: cachedURL)
         try? FileManager.default.removeItem(at: peersCacheDir.appendingPathComponent("\(safe).readings"))
-    }
-
-    static func fetchReleaseManifestOnly(token: String, gistId: String) async throws -> ReleaseManifest? {
-        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanId = normalizeGistId(gistId)
-        let (_, target) = try await privateSyncTarget(token: cleanToken, gistId: cleanId)
-        guard let files = target["files"] as? [String: [String: Any]] else { throw GistSyncError.malformedPayload }
-        guard let meta = files[AppUpdater.manifestFilename] else { return nil }
-        guard meta["truncated"] as? Bool != true, let text = meta["content"] as? String else {
-            throw AppUpdateError.malformedReleaseGist
-        }
-        guard let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: Data(text.utf8)),
-              AppUpdater.validManifest(manifest) else { throw AppUpdateError.invalidManifest }
-        return manifest
     }
 
     private static func extractErrorMessage(_ data: Data) -> String {

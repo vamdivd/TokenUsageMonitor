@@ -2,6 +2,18 @@
 
 原生 SwiftUI + Swift Charts macOS 菜单栏与桌面应用，支持统一监控 **OpenAI（Codex 含历史归档）** 与 **Google（Antigravity 桌面端 + CLI）** 的本机及多机共享 Token 消耗、账号额度周期与会话上下文诊断。
 
+## v1.16.0 · GitHub Release 自动更新
+
+- 应用启动时和运行期间每 30 分钟检查一次[最新正式版](https://github.com/vamdivd/TokenUsageMonitor/releases/latest)。Mac 从睡眠唤醒且上次检查已满 5 分钟时也会检查。可随时在「设置 → 设备与更新 → 在线升级」手动检查。
+- 检查更新无需登录 GitHub，也无需开启多机同步。更新器使用独立的匿名连接，不发送同步凭据、设备名称或用量数据。多机同步仍使用原有的私密 Gist。
+- 有更新时，应用自动下载通用 DMG，核对文件大小、GitHub 附件 SHA-256、应用标识、版本、处理器架构和代码签名。通过校验后，在菜单栏、主窗口和设置中提示「重启安装」。已允许系统通知时还会收到一次提醒。
+- 点击「重启安装」才会替换当前应用。此时需要联网复核正式版，已下载的 DMG 会复用。若版本撤回、附件更换或校验失败，当前应用保持不变。替换失败或系统拒绝启动时会尝试恢复旧版。当前使用本地临时签名，未经 Apple 公证。GitHub 上的附件摘要与下载文件来自同一发布者，更新仍依赖对该仓库的信任。
+- **首次切换**　v1.15.0 及更早版本只检查旧 Gist 通道。若旧版未提示升级，可从[发布页](https://github.com/vamdivd/TokenUsageMonitor/releases)手动安装一次 v1.16.0 或更高版本。之后无需再上传 Gist 安装包。
+
+### 发布后续版本
+
+在 `Resources/Info.plist` 中递增版本和构建号，使用三段数字版本号。运行 `bash scripts/package_dmg.sh --no-install` 生成通用安装包和 `dist/SHA256SUMS.txt`。在本仓库发布与应用版本匹配的正式 Release，标签为 `vX.Y.Z`，附上 `TokenUsageMonitor-X.Y.Z-Universal.dmg`，将它设为 Latest。建议同时附上校验文件供手动下载者核对。更新器使用 [GitHub Release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 返回的附件摘要。只推送代码、标签、草稿或预发布版不会触发更新。
+
 ## v1.15.0 · 额度卡和菜单交互
 
 - **切换视图**　菜单栏的「剩余额度 / 用量明细」、日历与趋势、5h 与 7d，以及主窗口侧边栏的选中背景会跟随选择移动。连续切换时可以直接改选。
@@ -132,9 +144,9 @@ Pro 周额度卡将 7d、剩余比例和倒计时放在一行。剩余额度页�
   - **今日 24 小时分时视图**：切换「今日」自动按 `00:00–24:00`（UTC+8）按小时拆解，配套「今日高峰时段」与「今日模型构成」卡片；图表支持 **「按来源 | 按类型 | 去缓存」** 三态堆叠、防丢焦悬停保持、气泡内就近直点「查看会话 →」及单击锁定 / 再点直达。
   - **双公司账号级共享额度估算**：拆分本机实测、已同步设备、未同步端估算与剩余可用轮次，并结合周消耗配速预测触顶日期；支持原生系统通知（80%/95% 预警与满血恢复提醒）。
   - **会话上下文膨胀诊断抽屉**：支持按项目、日期、小时时段、模型多维下钻及一键隐藏自动评审/子代理会话，右侧抽屉绘制每步上下文增长曲线。
-- **多机同步与私密通道在线升级**
+- **多机同步与在线升级**
   - 通过 GitHub Secret Gist 自动同步各设备脱敏后的按小时统计（仅需 `gist` 权限，凭证本地 `0600` 权限存放且不进备份），支持云端同步同伴设备备注名与远端 Linux 同步脚本（`scripts/sync_agent.py`）。
-  - 复用私密 Gist 分片通道实现应用内一键在线升级，下载前自动校验最新清单、核对 SHA-256 摘要与 `codesign` 代码签名后替换并重启。
+  - 直接从 GitHub Release 自动下载并校验正式版，确认后安装并重启。
 - **桌面体验细节**
   - 支持全局快捷键 `⌥⌘T` 呼出/收起主面板、智能 Dock 模式（仅打开窗口时显示在 Dock 与 `⌘Tab`）、单价表自定义与当前视图 JSON 导出。
 
@@ -163,7 +175,8 @@ Sources/
   PopoverView.swift       # 状态栏图标与下拉面板
   SettingsView.swift      # 设置窗口（显示、多机同步、设备管理与在线升级）
   GistSyncService.swift   # GitHub Secret Gist 同步客户端与脱敏处理
-  AppUpdater.swift        # 私密 Gist 分片升级器（SHA-256 + codesign + 替换重启）
+  GitHubRelease.swift     # 匿名查询 GitHub 正式版、筛选安装包、验证下载摘要
+  AppUpdater.swift        # 缓存 DMG、复核应用签名与版本、替换重启与回退
   GlobalHotkey.swift      # Carbon 全局快捷键（⌥⌘T）
   Theme.swift             # 配色、字体、格式化器与通用组件
   Motion.swift            # 分段选择、数字滚动和面板过渡
@@ -178,7 +191,7 @@ scripts/
   benchmark.sh            # 在临时目录生成 201 个模拟日志，测量扫描与追加开销
   build_app.sh            # 本机架构快速编译并安装至 ~/Applications
   package_dmg.sh          # 编译 arm64 + x86_64 通用二进制并打包 Universal DMG
-  publish_update.py       # 打包并推送最新 .app 至私密 Gist 更新通道
+  publish_update.py       # 仅供 v1.15.0 及更早客户端迁移，常规发布无需运行
   sync_agent.py           # 远端 Linux / 无桌面机器同步代理脚本
   gen_icon.swift          # 图标生成脚本
 ```
@@ -212,6 +225,9 @@ bash scripts/test.sh
 
 # 额外核验构建产物的应用标识、版本和可用架构
 bash scripts/test.sh "$PWD/dist/TokenUsageMonitor.app"
+
+# 使用打包好的 DMG 在临时目录模拟下载、复用和安装前校验，不替换本机应用
+bash scripts/test.sh "$PWD/dist/TokenUsageMonitor.app" "$PWD/dist/TokenUsageMonitor-1.16.0-Universal.dmg"
 
 # 独立性能测试，测量初次扫描、无变化刷新、连续 7 次追加的中位耗时、重启后读取
 bash scripts/benchmark.sh

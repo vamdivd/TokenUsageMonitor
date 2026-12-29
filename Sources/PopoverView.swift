@@ -261,34 +261,34 @@ struct PopoverView: View {
         .padding(.horizontal, 2)
     }
 
-    private func updateBanner(_ upd: ReleaseManifest) -> some View {
+    private func updateBanner(_ upd: GitHubRelease) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(Palette.action)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("发现新版本 v\(upd.version)")
+                    Text("v\(upd.version) 已就绪")
                         .font(.system(size: 12, weight: .semibold))
-                    if store.isUpdatingApp && !store.updateStatusText.isEmpty {
+                    if store.isUpdatingApp || store.isCheckingUpdate {
                         Text(store.updateStatusText)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                    } else if let notes = upd.notes, !notes.isEmpty {
-                        Text(notes)
+                    } else {
+                        Text("安装包已下载并通过校验")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 4)
-                Button(store.isUpdatingApp ? "升级中…" : "一键升级") {
+                Button(store.isUpdatingApp ? "正在安装…" : "重启安装") {
                     store.installAvailableUpdate()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(store.isUpdatingApp)
+                .disabled(store.isUpdatingApp || store.isCheckingUpdate)
             }
             if store.updateStatusIsError && !store.updateStatusText.isEmpty {
                 Text(store.updateStatusText)
