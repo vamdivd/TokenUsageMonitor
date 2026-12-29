@@ -27,6 +27,8 @@ git push origin refs/tags/v1.16.1
 
 在 [Actions → macOS Release](https://github.com/vamdivd/TokenUsageMonitor/actions/workflows/release.yml) 查看进度。点击 **Run workflow** 并填入模拟标签可以只验证打包和测试，构建产物保留 7 天。推送普通分支、预发布标签（如 `v1.17.0-rc1`）、移动或删除标签均不会发布。
 
+首次构建使用 GitHub 托管的 Intel Mac。如果因排队超时没能分配到机器，可以在原任务中点击 **Re-run failed jobs**。重跑构建时会切换到 Apple Silicon Mac，同样生成双架构通用包。
+
 若上传中断，先核对 [Releases](https://github.com/vamdivd/TokenUsageMonitor/releases) 的状态。尚未发布时可以重跑原任务，工作流仅接续同一提交创建的自动化草稿。已有正式版、同名手工草稿、标签指向改变或已有更高正式版时会停止。需要修改代码时，提交修复后使用新的版本号。
 
 ## v1.15.0 · 额度卡和菜单交互

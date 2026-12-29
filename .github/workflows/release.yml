@@ -21,7 +21,9 @@ env:
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
-    runs-on: macos-26
+    # Both pools can cross-compile the Universal app. A rerun can use a different
+    # pool if the first job never acquired a hosted macOS runner.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 25
     outputs:
       commit: ${{ steps.version.outputs.commit }}
