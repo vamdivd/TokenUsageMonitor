@@ -10,9 +10,24 @@
 - 点击「重启安装」才会替换当前应用。此时需要联网复核正式版，已下载的 DMG 会复用。若版本撤回、附件更换或校验失败，当前应用保持不变。替换失败或系统拒绝启动时会尝试恢复旧版。当前使用本地临时签名，未经 Apple 公证。GitHub 上的附件摘要与下载文件来自同一发布者，更新仍依赖对该仓库的信任。
 - **首次切换**　v1.15.0 及更早版本只检查旧 Gist 通道。若旧版未提示升级，可从[发布页](https://github.com/vamdivd/TokenUsageMonitor/releases)手动安装一次 v1.16.0 或更高版本。之后无需再上传 Gist 安装包。
 
-### 发布后续版本
+### 用版本标签发布
 
-在 `Resources/Info.plist` 中递增版本和构建号，使用三段数字版本号。运行 `bash scripts/package_dmg.sh --no-install` 生成通用安装包和 `dist/SHA256SUMS.txt`。在本仓库发布与应用版本匹配的正式 Release，标签为 `vX.Y.Z`，附上 `TokenUsageMonitor-X.Y.Z-Universal.dmg`，将它设为 Latest。建议同时附上校验文件供手动下载者核对。更新器使用 [GitHub Release API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 返回的附件摘要。只推送代码、标签、草稿或预发布版不会触发更新。
+在另一台 Mac 上首次使用时，先在 `main` 执行 `git pull --ff-only`，确保要发布的提交已包含 [发布工作流](.github/workflows/release.yml)。提交好改动后，给要发布的提交推送一个全新的 `vX.Y.Z` 标签。以下示例将当前提交发布为 `v1.16.1`，实际使用时换成比最新正式版更高的版本号。
+
+```bash
+git tag -a v1.16.1 -m "Token 用量监控 v1.16.1"
+git push origin refs/tags/v1.16.1
+```
+
+也可以直接用 `git push origin HEAD:refs/tags/v1.16.1` 创建远端轻量标签。两种方式选一种即可。标签只包含已提交的代码，推送标签不会同时更新远端分支。
+
+1. GitHub Actions 在临时的 macOS 环境中按标签写入版本号，构建号取源码中的基础值加工作流运行序号。无需手改 `Info.plist`，工作流不会回写仓库。
+2. 自动编译 Apple Silicon 和 Intel 通用应用，打包 DMG，校验架构、签名与 SHA-256，运行 Swift 和 Python 测试及模拟升级。
+3. 测试通过后创建 Release 草稿，自动生成发行说明，上传 `TokenUsageMonitor-X.Y.Z-Universal.dmg` 和 `SHA256SUMS.txt`。复核标签指向、版本顺序和 GitHub 返回的附件摘要后，发布并确认 Latest。整个过程使用工作流临时令牌，不需要个人令牌或 Gist。
+
+在 [Actions → macOS Release](https://github.com/vamdivd/TokenUsageMonitor/actions/workflows/release.yml) 查看进度。点击 **Run workflow** 并填入模拟标签可以只验证打包和测试，构建产物保留 7 天。推送普通分支、预发布标签（如 `v1.17.0-rc1`）、移动或删除标签均不会发布。
+
+若上传中断，先核对 [Releases](https://github.com/vamdivd/TokenUsageMonitor/releases) 的状态。尚未发布时可以重跑原任务，工作流仅接续同一提交创建的自动化草稿。已有正式版、同名手工草稿、标签指向改变或已有更高正式版时会停止。需要修改代码时，提交修复后使用新的版本号。
 
 ## v1.15.0 · 额度卡和菜单交互
 
@@ -191,6 +206,7 @@ scripts/
   benchmark.sh            # 在临时目录生成 201 个模拟日志，测量扫描与追加开销
   build_app.sh            # 本机架构快速编译并安装至 ~/Applications
   package_dmg.sh          # 编译 arm64 + x86_64 通用二进制并打包 Universal DMG
+  github_release.py       # 在 Actions 中生成版本信息、核验附件和发布 GitHub Release
   publish_update.py       # 仅供 v1.15.0 及更早客户端迁移，常规发布无需运行
   sync_agent.py           # 远端 Linux / 无桌面机器同步代理脚本
   gen_icon.swift          # 图标生成脚本
