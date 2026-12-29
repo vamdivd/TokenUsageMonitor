@@ -120,6 +120,20 @@ struct CurrentQuotas: View {
         let recorded = amount > 0 && !w.isIdleFull()
         let reset = w.resetsAt.flatMap { $0 > Date() ? Formatters.dateTimeShort.string(from: $0) : nil }
         let comparison = cycle?.changePercent.map { String(format: "%+.1f%%", $0) }
+        let helpLines: [String?] = [
+            recorded ? "已记录 \(Formatters.integer(Int(amount))) Token" : nil,
+            reset.map { "重置时间 \($0)" },
+            cycle?.comparisonNote,
+            "查看\(pool.name)额度历史"
+        ]
+        let labelParts: [String?] = [
+            pool.name, w.limitTitle, "已用 \(Formatters.percent(used))",
+            recorded ? "已记录 \(amount) Token" : nil,
+            w.shortCountdownText(),
+            comparison.map { "估算满额较上轮 \($0)" }
+        ]
+        let helpText = helpLines.compactMap { $0 }.joined(separator: "\n")
+        let accessibilityText = labelParts.compactMap { $0 }.joined(separator: "，")
         let summary = VStack(alignment: .leading, spacing: 3) {
             Text(w.limitTitle).font(.callout.weight(.medium)).foregroundStyle(.secondary)
             if recorded {
@@ -167,12 +181,8 @@ struct CurrentQuotas: View {
                 .frame(height: 76)
             }
             .buttonStyle(NavigationRowStyle())
-            .help((recorded ? "已记录 \(Formatters.integer(Int(amount))) Token\n" : "") +
-                  (reset.map { "重置时间 \($0)\n" } ?? "") +
-                  (cycle.map { $0.comparisonNote + "\n" } ?? "") + "查看\(pool.name)额度历史")
-            .accessibilityLabel("\(pool.name)，\(w.limitTitle)，已用 \(Formatters.percent(used))，" +
-                (recorded ? "已记录 \(amount) Token，" : "") + w.shortCountdownText() +
-                (comparison.map { "，估算满额较上轮 \($0)" } ?? ""))
+            .help(helpText)
+            .accessibilityLabel(accessibilityText)
             if let speed = cycle?.localSpeed {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
