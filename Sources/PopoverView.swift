@@ -100,6 +100,7 @@ struct PopoverView: View {
 
     static let width: CGFloat = 420
     @ViewState private var usage = false
+    @ViewState private var refreshAngle = 0.0
     @Environment(\.colorScheme) private var scheme
 
     init(store: UsageStore, usage: Bool = false) {
@@ -158,11 +159,14 @@ struct PopoverView: View {
                 upgradedToastBanner(version)
             }
             ProgressNotice(store: store, compact: true)
-            if usage || groups.isEmpty {
-                details(groups)
-            } else {
-                QuotaBoard(store: store, compact: true)
+            VStack(spacing: 0) {
+                if usage || groups.isEmpty {
+                    details(groups)
+                } else {
+                    QuotaBoard(store: store, compact: true)
+                }
             }
+            .revealPane(on: usage)
             if let hint = googleFailoverTip() {
                 Label(hint, systemImage: "arrow.triangle.branch")
                     .font(.caption).foregroundStyle(.secondary)
@@ -187,11 +191,8 @@ struct PopoverView: View {
                 .card(padding: 14)
             }
             HStack {
-                Picker("用量详情", selection: $store.popoverPane) {
-                    ForEach(PopoverPane.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+                SlidingPicker(title: "用量详情", selection: $store.popoverPane,
+                              options: PopoverPane.allCases) { $0.rawValue }
                 Spacer(minLength: 6)
                 switch store.popoverPane {
                 case .trend:
@@ -210,7 +211,7 @@ struct PopoverView: View {
                     Text("近 30 天").font(.callout).foregroundStyle(.secondary)
                 }
             }
-            Group {
+            VStack(spacing: 0) {
                 switch store.popoverPane {
                 case .trend: weekChart
                 case .sources: sources
@@ -218,6 +219,7 @@ struct PopoverView: View {
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 126, alignment: .topLeading)
+            .revealPane(on: store.popoverPane)
             .padding(.horizontal, 2)
         }
         .padding(.horizontal, 3)
@@ -228,11 +230,8 @@ struct PopoverView: View {
             if store.quotaGroups.isEmpty {
                 Text("今日用量").font(.headline)
             } else {
-                Picker("菜单栏内容", selection: $usage) {
-                    Text("剩余额度").tag(false)
-                    Text("用量明细").tag(true)
-                }
-                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                SlidingPicker(title: "菜单栏内容", selection: $usage,
+                              options: [false, true]) { $0 ? "用量明细" : "剩余额度" }
             }
             Spacer(minLength: 0)
             if let overview = store.overview {
@@ -248,8 +247,12 @@ struct PopoverView: View {
             }
             iconButton("arrow.clockwise", help: "刷新用量") { store.refreshAndSync() }
                 .disabled(store.isRefreshing || store.isSyncingGist)
-                .rotationEffect(.degrees(store.isRefreshing ? 180 : 0))
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: store.isRefreshing)
+                .rotationEffect(.degrees(refreshAngle))
+                .onChange(of: store.isRefreshing || store.isSyncingGist) { _, busy in
+                    if busy && !reduceMotion {
+                        withAnimation(.easeInOut(duration: 0.48)) { refreshAngle += 360 }
+                    }
+                }
             iconButton("clock.arrow.circlepath", help: "额度历史") {
                 store.page = .quotaHistory
                 store.openDashboard()
@@ -339,15 +342,16 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Text(Formatters.tokens(snap.today.totalTokens)).font(.hero).monospacedDigit()
+                    .rollingNumber(Double(snap.today.totalTokens))
                 Text("Token").font(.body.weight(.medium)).foregroundStyle(.secondary)
             }
             .help("\(Formatters.integer(Int(snap.today.totalTokens))) Token")
             HStack(spacing: 12) {
-                stat(Formatters.integer(snap.today.calls), "调用次数")
+                stat(Formatters.integer(snap.today.calls), "调用次数", Double(snap.today.calls))
                 Divider().frame(height: 27)
-                stat(Formatters.percent(snap.today.cacheHitRate), "缓存命中率")
+                stat(Formatters.percent(snap.today.cacheHitRate), "缓存命中率", snap.today.cacheHitRate)
                 Divider().frame(height: 27)
-                stat(Formatters.usd(snap.today.estCostUSD), "等效成本")
+                stat(Formatters.usd(snap.today.estCostUSD), "等效成本", snap.today.estCostUSD)
             }
         }
         .padding(.horizontal, 3)
@@ -404,6 +408,7 @@ struct PopoverView: View {
                     if displayTotal {
                         Text("\(Formatters.tokens(total)) Token")
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .rollingNumber(Double(total))
                             .layoutPriority(1)
                     } else if window.isIdleFull(), let rem = qe?.remainingEstimatedTokens {
                         Text("≈\(Formatters.tokens(rem)) Token").font(.callout)
@@ -412,6 +417,7 @@ struct PopoverView: View {
                     Text(window.shortCountdownText()).font(.caption).foregroundStyle(.secondary)
                     Text(Formatters.percent(pct, digits: 0))
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .rollingNumber(pct)
                         .foregroundStyle(.primary)
                         .frame(width: 38, alignment: .trailing)
                 }
@@ -667,6 +673,7 @@ struct PopoverView: View {
                     if ag > 0 { Capsule().fill(Palette.agy) }
                     if cx == 0 && ag == 0 { Capsule().fill(Color.primary.opacity(0.08)) }
                 }
+                .animation(reduceMotion ? nil : MonitorMotion.measure, value: Double(cx) / Double(total))
             }
             .frame(height: 6)
             sourceRow("OpenAI · Codex", Palette.codex, cx, Double(cx) / Double(total))
@@ -682,9 +689,11 @@ struct PopoverView: View {
             Text(Formatters.tokens(tokens))
                 .font(.system(size: 12, weight: .medium))
                 .monospacedDigit()
+                .rollingNumber(Double(tokens))
             Text(Formatters.percent(share * 100))
                 .font(.system(size: 12))
                 .monospacedDigit()
+                .rollingNumber(share)
                 .foregroundStyle(.secondary)
                 .frame(width: 46, alignment: .trailing)
         }
@@ -726,6 +735,7 @@ struct PopoverView: View {
                             Text(Formatters.tokens(p.totalTokens))
                                 .font(.system(size: 12, weight: .medium))
                                 .monospacedDigit()
+                                .rollingNumber(Double(p.totalTokens))
                                 .frame(width: 50, alignment: .trailing)
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 9, weight: .semibold))
@@ -733,8 +743,9 @@ struct PopoverView: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NavigationRowStyle())
                 }
+                .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: top.map(\.id))
             }
         }
     }
@@ -749,6 +760,7 @@ struct PopoverView: View {
                         Text(Formatters.tokens(snap.today.totalTokens) + " Token")
                             .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .monospacedDigit().foregroundStyle(.primary)
+                            .rollingNumber(Double(snap.today.totalTokens))
                     }
                     .padding(.vertical, 5)
                 }
@@ -782,11 +794,12 @@ struct PopoverView: View {
             .foregroundStyle(.secondary)
     }
 
-    private func stat(_ value: String, _ label: String) -> some View {
+    private func stat(_ value: String, _ label: String, _ number: Double) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value)
                 .font(.system(size: 16, weight: .semibold, design: .rounded))
                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+                .rollingNumber(number)
             Text(label)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -802,7 +815,7 @@ struct PopoverView: View {
                 .frame(width: 27, height: 27)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(NavigationRowStyle())
+        .buttonStyle(NavigationRowStyle(pressedScale: 0.90))
         .foregroundStyle(.secondary)
         .accessibilityLabel(help)
         .help(help)

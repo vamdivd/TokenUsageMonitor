@@ -107,24 +107,30 @@ extension View {
 
 struct NavigationRowStyle: ButtonStyle {
     var selected: Bool = false
+    var pressedScale: CGFloat = 0.983
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
-        Row(configuration: configuration, selected: selected, reduceMotion: reduceMotion)
+        Row(configuration: configuration, selected: selected, pressedScale: pressedScale, reduceMotion: reduceMotion)
     }
 
     private struct Row: View {
         let configuration: ButtonStyle.Configuration
         let selected: Bool
+        let pressedScale: CGFloat
         let reduceMotion: Bool
+        @Environment(\.isEnabled) private var enabled
         @ViewState private var inside = false
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+            let pressed = enabled && configuration.isPressed
             configuration.label
+                .background(shape.fill(Color.primary.opacity(pressed ? 0.12 : (inside && enabled && !selected ? 0.06 : 0))))
+                .scaleEffect(pressed && !reduceMotion ? pressedScale : 1)
+                .animation(reduceMotion ? nil : (pressed ? MonitorMotion.press : MonitorMotion.release), value: pressed)
+                .background(shape.fill(Color.accentColor.opacity(selected ? 0.16 : 0)))
                 .contentShape(Rectangle())
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.16) :
-                        Color.primary.opacity(configuration.isPressed ? 0.12 : (inside ? 0.065 : 0))))
                 .onHover { inside = $0 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: inside)
+                .animation(reduceMotion ? nil : MonitorMotion.hover, value: inside)
                 .accessibilityAddTraits(selected ? .isSelected : [])
         }
     }
@@ -154,13 +160,14 @@ struct InlineBar: View {
     let ratio: Double
     var color: Color = Palette.codex
     var height: CGFloat = 4
+    @Environment(\.accessibilityReduceMotion) private var reduced
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.07))
-                if ratio > 0 {
-                    Capsule().fill(color).frame(width: min(geo.size.width, max(1, geo.size.width * CGFloat(ratio))))
-                }
+                Capsule().fill(color)
+                    .frame(width: ratio > 0 ? min(geo.size.width, max(1, geo.size.width * CGFloat(ratio))) : 0)
+                    .animation(reduced ? nil : MonitorMotion.measure, value: ratio)
             }
         }
         .frame(height: height)
@@ -172,6 +179,7 @@ struct UsageMetric: View {
     let symbol: String
     let color: Color
     let value: String
+    var number: Double? = nil
     let caption: String
     var isPrimary = false
 
@@ -186,6 +194,7 @@ struct UsageMetric: View {
                 Text(value)
                     .font(isPrimary ? .hero : .metric)
                     .monospacedDigit()
+                    .rollingNumber(number)
                     .minimumScaleFactor(0.65)
                     .lineLimit(1)
                 if isPrimary {
@@ -251,33 +260,29 @@ struct SplitQuotaBar: View {
     var color: Color = Palette.codex
     var height: CGFloat = 6
 
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @ViewState private var appeared = false
+
     var body: some View {
-        let tot = min(1, max(0, totalPercent / 100))
-        let loc = min(tot, max(0, (localPercent ?? totalPercent) / 100))
-        let syn = min(max(0, tot - loc), max(0, syncedPeersPercent / 100))
-        let hasUnsynced = (tot - loc - syn) > 0.005
-        let hasSynced = syn > 0.005
+        let fill = QuotaFill(totalPercent: totalPercent, localPercent: localPercent, syncedPeersPercent: syncedPeersPercent)
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.07))
-                if tot > 0 {
-                    Capsule()
-                        .fill((hasUnsynced || hasSynced) ? color.opacity(0.43) : color)
-                        .frame(width: max(height, geo.size.width * CGFloat(tot)))
-                }
-                if (loc + syn) > 0 && hasSynced {
-                    Capsule()
-                        .fill(color.opacity(0.62))
-                        .frame(width: max(height, geo.size.width * CGFloat(loc + syn)))
-                }
-                if loc > 0 && (hasUnsynced || hasSynced) {
-                    Capsule()
-                        .fill(color)
-                        .frame(width: max(height, geo.size.width * CGFloat(loc)))
-                }
+                segment(fill.total, in: geo.size.width, opacity: fill.split ? 0.43 : 1)
+                segment(fill.known, in: geo.size.width, opacity: fill.hasSynced ? 0.62 : 0)
+                segment(fill.local, in: geo.size.width, opacity: fill.split ? 1 : 0)
             }
+            .animation(reduced ? nil : MonitorMotion.measure, value: fill)
+            .animation(reduced ? nil : MonitorMotion.measure, value: appeared)
         }
         .frame(height: height)
+        .onAppear { appeared = true }
+    }
+
+    private func segment(_ end: Double, in width: CGFloat, opacity: Double) -> some View {
+        let length = end > 0 ? min(width, max(height, width * end)) : 0
+        return Capsule().fill(color.opacity(opacity))
+            .frame(width: appeared || reduced ? length : 0)
     }
 }
 
@@ -288,40 +293,33 @@ struct QuotaRing: View {
     var baseColor: Color = Palette.codex
     var lineWidth: CGFloat = 9
     var compact = false
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
     var body: some View {
         let tint = Palette.quota(percent, base: baseColor)
-        let tot = CGFloat(min(100, max(0, percent)) / 100)
-        let loc = CGFloat(min(Double(tot), max(0, (localPercent ?? percent) / 100)))
-        let syn = CGFloat(min(max(0, Double(tot - loc)), max(0, syncedPeersPercent / 100)))
-        let hasUnsynced = (tot - loc - syn) > 0.005
-        let hasSynced = syn > 0.005
+        let fill = QuotaFill(totalPercent: percent, localPercent: localPercent, syncedPeersPercent: syncedPeersPercent)
         ZStack {
             Circle().stroke(Color.primary.opacity(0.07), lineWidth: lineWidth)
-            if tot > 0 {
-                Circle()
-                    .trim(from: 0, to: tot)
-                    .stroke((hasUnsynced || hasSynced) ? tint.opacity(0.43) : tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
+            ZStack {
+                arc(fill.total, tint.opacity(fill.split ? 0.43 : 1))
+                arc(fill.known, tint.opacity(fill.hasSynced ? 0.62 : 0))
+                arc(fill.local, tint.opacity(fill.split ? 1 : 0))
             }
-            if (loc + syn) > 0 && hasSynced {
-                Circle()
-                    .trim(from: 0, to: loc + syn)
-                    .stroke(tint.opacity(0.62), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            }
-            if loc > 0 && (hasUnsynced || hasSynced) {
-                Circle()
-                    .trim(from: 0, to: loc)
-                    .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            }
+            .rotationEffect(.degrees(-90))
+            .animation(reduced ? nil : MonitorMotion.measure, value: fill)
             VStack(spacing: 0) {
                 Text(Formatters.percent(percent, digits: 0))
                     .font(.system(size: compact ? 15 : 21, weight: .semibold, design: .rounded))
                     .monospacedDigit()
+                    .rollingNumber(percent)
                 if !compact { Text("已使用").font(.caption).foregroundStyle(.secondary) }
             }
         }
+    }
+
+    private func arc(_ end: Double, _ tint: Color) -> some View {
+        Circle().trim(from: 0, to: end)
+            .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
     }
 }
 

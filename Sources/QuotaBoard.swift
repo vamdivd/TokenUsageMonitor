@@ -30,7 +30,10 @@ struct QuotaBoard: View {
         .onDisappear { hover = nil; preview = nil; focus = nil }
         .task(id: hover) {
             guard let hover else { preview = nil; return }
-            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            if preview == nil {
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            }
+            guard self.hover == hover, !Task.isCancelled else { return }
             preview = hover
         }
     }
@@ -118,13 +121,9 @@ private struct QuotaPanel: View {
                     }
                 }
                 Spacer(minLength: 0)
-                Picker("额度视图", selection: Binding(get: { slot != nil }, set: { on in
+                SlidingPicker(title: "额度视图", selection: Binding(get: { slot != nil }, set: { on in
                     store.selectedTrend = on ? statuses.first?.id : nil
-                })) {
-                    Text("日历").tag(false)
-                    Text("趋势").tag(true)
-                }
-                .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+                }), options: [false, true], compact: true) { $0 ? "趋势" : "日历" }
             }
             .lineLimit(1).padding(.horizontal, 5).frame(height: 22)
             ResetCalendar(dials: dials, month: month) { dial in
@@ -134,6 +133,7 @@ private struct QuotaPanel: View {
             }
             .frame(minHeight: 174)
             .opacity(slot == nil ? 1 : 0)
+            .allowsHitTesting(slot == nil)
             .disabled(slot != nil)
             .accessibilityHidden(slot != nil)
             .overlay {
@@ -142,15 +142,19 @@ private struct QuotaPanel: View {
                         .id(slot)
                 }
             }
+            .revealPane(on: slot)
         }
         .opacity(inspecting == nil ? 1 : 0)
+        .allowsHitTesting(inspecting == nil)
         .accessibilityHidden(inspecting != nil)
         .overlay {
             if let status = inspecting {
                 QuotaInspection(status: status, cycle: QuotaHistory.current(
                     in: store.quotaCycles, pool: status.id.pool, window: status.reading.window))
+                    .allowsHitTesting(false)
             }
         }
+        .revealPane(on: inspecting?.id)
         .padding(.horizontal, 10).padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .modifier(QuotaGlass(tint: nil))
@@ -172,13 +176,9 @@ private struct QuotaPanel: View {
         if dials.first(where: { $0.id == slot.pool })?.group.weeklyOnly == true {
             Text("7d").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
         } else {
-            Picker("周期", selection: Binding(get: { slot.period }, set: { period in
+            SlidingPicker(title: "周期", selection: Binding(get: { slot.period }, set: { period in
                 store.showTrend(QuotaSlot(pool: slot.pool, period: period))
-            })) {
-                Text("5h").tag(QuotaPeriod.fiveHours)
-                Text("7d").tag(QuotaPeriod.weekly)
-            }
-            .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+            }), options: [.fiveHours, .weekly], compact: true) { $0.tag }
         }
     }
 }

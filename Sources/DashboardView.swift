@@ -98,6 +98,10 @@ struct DetailRouter: View {
 
 struct SidebarView: View {
     @ObservedObject var store: UsageStore
+    @Namespace private var pages
+    @Namespace private var providers
+    @Namespace private var machines
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
     private var ink: Color { scheme == .dark ? Color(white: 0.94) : Color(white: 0.12) }
     private var muted: Color { scheme == .dark ? Color(white: 0.72) : Color(white: 0.38) }
@@ -126,15 +130,35 @@ struct SidebarView: View {
                         .padding(.horizontal, 11)
                         .frame(height: 34)
                     }
-                    .buttonStyle(NavigationRowStyle(selected: selected))
+                    .buttonStyle(NavigationRowStyle())
+                    .matchedGeometryEffect(id: p, in: pages)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
                 filters(devices: devices, cxCount: cxCount, agCount: agCount)
+            }
+            .background {
+                marker(store.page ?? .overview, in: pages)
+                if store.page != .quotaHistory {
+                    marker(store.providerFilter, in: providers)
+                    if (devices.count > 1 && store.deviceFilter == "all") ||
+                        devices.contains(where: { $0.deviceId == store.deviceFilter }) {
+                        marker(store.deviceFilter, in: machines)
+                    }
+                }
             }
             .padding(12)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { sidebarFooter }
         .foregroundStyle(ink, muted)
         .background(scheme == .dark ? Color(white: 0.13).opacity(0.65) : Color(white: 0.96).opacity(0.54))
+    }
+
+    private func marker<ID: Hashable>(_ id: ID, in namespace: Namespace.ID) -> some View {
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .fill(Color.accentColor.opacity(0.16))
+            .matchedGeometryEffect(id: id, in: namespace, isSource: false)
+            .animation(reduced ? nil : MonitorMotion.select, value: id)
+            .allowsHitTesting(false)
     }
 
     private func groupTitle(_ title: String) -> some View {
@@ -328,6 +352,7 @@ struct SidebarView: View {
             Text(Formatters.percent(pct, digits: 0))
                 .font(.system(size: 10.5, weight: .semibold))
                 .monospacedDigit()
+                .rollingNumber(pct)
                 .foregroundStyle(ink)
                 .frame(width: 34, alignment: .trailing)
         }
@@ -369,7 +394,9 @@ struct SidebarView: View {
             .padding(.horizontal, 11)
             .frame(height: 30)
         }
-        .buttonStyle(NavigationRowStyle(selected: isSelected))
+        .buttonStyle(NavigationRowStyle())
+        .matchedGeometryEffect(id: id, in: machines)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .help(helpText)
     }
 
@@ -409,7 +436,9 @@ struct SidebarView: View {
             .padding(.horizontal, 11)
             .frame(height: 30)
         }
-        .buttonStyle(NavigationRowStyle(selected: isSelected))
+        .buttonStyle(NavigationRowStyle())
+        .matchedGeometryEffect(id: filter, in: providers)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -485,10 +514,11 @@ struct OverviewContent: View {
     private var metrics: some View {
         let s = snap.summary
         let today = store.daysWindow == .d1
+        let secondaryTokens = today ? snap.last7Days.totalTokens / 7 : snap.today.totalTokens
         let peak = snap.hourly.max(by: { $0.total < $1.total })
         return HStack(spacing: 18) {
             UsageMetric(title: store.daysWindow.longLabel + "用量", symbol: "chart.bar.fill", color: Palette.action,
-                        value: Formatters.tokens(s.totalTokens),
+                        value: Formatters.tokens(s.totalTokens), number: Double(s.totalTokens),
                         caption: "\(Formatters.integer(s.calls)) 次调用 · \(Formatters.integer(snap.matchedSessions)) 个会话",
                         isPrimary: true)
                 .frame(minWidth: 186)
@@ -505,14 +535,14 @@ struct OverviewContent: View {
                 .help("查看这个时段的会话")
             } else {
                 UsageMetric(title: today ? "近 7 天日均" : "今日用量", symbol: "sun.max.fill", color: .orange,
-                            value: Formatters.tokens(today ? snap.last7Days.totalTokens / 7 : snap.today.totalTokens),
+                            value: Formatters.tokens(secondaryTokens), number: Double(secondaryTokens),
                             caption: "近 7 天 \(Formatters.tokens(snap.last7Days.totalTokens))")
             }
             UsageMetric(title: "缓存命中率", symbol: "bolt.fill", color: .green,
-                        value: Formatters.percent(s.cacheHitRate),
+                        value: Formatters.percent(s.cacheHitRate), number: s.cacheHitRate,
                         caption: "约节省 \(Formatters.usd(s.cacheSavingsUSD))")
             UsageMetric(title: "等效 API 成本", symbol: "dollarsign.circle.fill", color: Palette.partner,
-                        value: Formatters.usd(s.estCostUSD),
+                        value: Formatters.usd(s.estCostUSD), number: s.estCostUSD,
                         caption: today ? "近 7 天 \(Formatters.usd(snap.last7Days.estCostUSD))" : "按参考单价估算")
         }
     }
@@ -738,13 +768,8 @@ struct OverviewContent: View {
                         }
                     }
 
-                    Picker("图表分组", selection: $store.chartMode) {
-                        ForEach(ChartStackMode.allCases) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
-                    .controlSize(.small)
+                    SlidingPicker(title: "图表分组", selection: $store.chartMode,
+                                  options: ChartStackMode.allCases, compact: true) { $0.label }
                 }
             }
 

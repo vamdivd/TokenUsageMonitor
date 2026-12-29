@@ -59,7 +59,38 @@ extension MonitorTests {
                disabled.scan().agyPartnerRateLimit?.primary?.usedPercent == 75, "re-enabling resumes monitoring")
     }
 
+    private static func checkQuotaFill() {
+        let full = QuotaFill(totalPercent: 110, localPercent: nil, syncedPeersPercent: 30)
+        expect(full.total == 1 && full.known == 1 && full.local == 1 && !full.split,
+               "uncalibrated usage stays a single bounded segment")
+        let empty = QuotaFill(totalPercent: 0, localPercent: 42, syncedPeersPercent: 19)
+        expect(empty.total == 0 && empty.known == 0 && empty.local == 0 && !empty.split,
+               "zero leaves no visible usage segment")
+        let mixed = QuotaFill(totalPercent: 82, localPercent: 21, syncedPeersPercent: 28)
+        expect(mixed.split && mixed.hasSynced && abs(mixed.known - 0.49) < 0.000001,
+               "known end includes local and synced devices")
+        let clipped = QuotaFill(totalPercent: 32, localPercent: -10, syncedPeersPercent: 89)
+        expect(clipped.local == 0 && clipped.known == clipped.total && clipped.hasSynced,
+               "peers cannot exceed the available share")
+        let small = QuotaFill(totalPercent: 81, localPercent: 80.6, syncedPeersPercent: 0.4)
+        expect(!small.hasSynced && !small.split, "sub-half-point fragments remain merged")
+        for next in [full, empty, clipped, small] {
+            let nested = (0...16).allSatisfy { frame in
+                func tween(_ from: Double, _ to: Double) -> Double {
+                    let t = Double(frame) / 16
+                    return (1 - t) * from + t * to
+                }
+                let total = tween(mixed.total, next.total)
+                let known = tween(mixed.known, next.known)
+                let local = tween(mixed.local, next.local)
+                return 0 <= local && local <= known && known <= total && total <= 1
+            }
+            expect(nested, "ring and bar segments remain nested while updating")
+        }
+    }
+
     static func checkQuotaBoard() {
+        checkQuotaFill()
         let cal = Formatters.calendarUTC8
         func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0) -> Date {
             cal.date(from: DateComponents(year: year, month: month, day: day, hour: hour))!

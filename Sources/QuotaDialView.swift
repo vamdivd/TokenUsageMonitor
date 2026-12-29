@@ -85,49 +85,41 @@ private struct AntigravityMark: Shape {
     }
 }
 
+/// The two arcs can travel in opposite directions. Only their length interpolates.
+private struct DialArc: Shape {
+    let start: Double
+    let span: Double
+    var fraction: Double
+    var radius = 0.45
+
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard fraction > 0 else { return path }
+        path.addArc(center: CGPoint(x: rect.midX, y: rect.midY),
+                    radius: min(rect.width, rect.height) * radius,
+                    startAngle: .degrees(start), endAngle: .degrees(start + span * min(1, fraction)),
+                    clockwise: span < 0)
+        return path
+    }
+}
+
 private struct DialFace: View {
     let dial: QuotaDial
     let colors: DialPalette
+    let emphasized: QuotaPeriod?
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @ViewState private var appeared = false
 
     var body: some View {
         ZStack {
-            Canvas { context, size in
-                let diameter = min(size.width, size.height)
-                let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                func arc(_ start: Double, _ span: Double, _ fraction: Double, _ radius: CGFloat,
-                         _ weight: CGFloat, _ shading: GraphicsContext.Shading) {
-                    guard fraction > 0 else { return }
-                    var p = Path()
-                    p.addArc(center: center, radius: diameter * radius, startAngle: .degrees(start),
-                             endAngle: .degrees(start + span * fraction), clockwise: span < 0)
-                    context.stroke(p, with: shading, style: .init(lineWidth: diameter * weight, lineCap: .round))
-                }
-                for period in dial.group.periods {
-                    let upper = period == .fiveHours
-                    let reading = upper ? dial.short : dial.weekly
-                    let start = dial.group.weeklyOnly ? -90.0 : (upper ? 204.0 : 186.0)
-                    let span = dial.group.weeklyOnly ? 360.0 : (upper ? 132.0 : -192.0)
-                    let ink: Color = colors.dark ? .white : .black
-                    let track = ink.opacity(contrast == .increased ? 0.2 : 0.095)
-                    arc(start, span, 1, 0.45, 0.074, .color(track))
-                    guard let reading, reading.age != .expired else { continue }
-                    let color = colors.color(dial.id, reading)
-                    var end = color
-                    if colors.dark && reading.remaining > 20 && reading.age == .fresh {
-                        switch dial.id {
-                        case .codex: end = upper ? .mint : Color(red: 0.46, green: 0.94, blue: 0.37)
-                        case .gemini: end = upper ? Color(red: 0.45, green: 0.58, blue: 1) : .mint
-                        case .partner: end = upper ? .indigo : Color(red: 0.97, green: 0.58, blue: 0.91)
-                        }
-                    }
-                    arc(start, span, reading.remaining / 100, 0.45, 0.074,
-                        .linearGradient(Gradient(colors: [color, end]), startPoint: .zero,
-                                        endPoint: CGPoint(x: size.width, y: 0)))
-                    if let fraction = reading.timeFraction {
-                        arc(start, span, fraction, 0.333, 0.032, .color(ink.opacity(contrast == .increased ? 0.65 : 0.36)))
-                    }
-                }
+            ForEach(dial.group.periods) { period in
+                arcs(period)
             }
             Group {
                 if dial.id == .codex {
@@ -142,8 +134,55 @@ private struct DialFace: View {
             .frame(width: 28, height: 28)
         }
         .frame(width: 86, height: 86)
+        .onAppear { appeared = true }
         .help(dial.group.weeklyOnly ? "外环表示本周剩余额度，内环表示距周额度重置的剩余时间。" : "上弧为 5 小时，下弧为 7 天。彩色外弧表示剩余额度，内弧表示距重置的剩余时间。")
         .accessibilityHidden(true)
+    }
+    private func arcs(_ period: QuotaPeriod) -> some View {
+        let upper = period == .fiveHours
+        let start = dial.group.weeklyOnly ? -90.0 : (upper ? 204.0 : 186.0)
+        let span = dial.group.weeklyOnly ? 360.0 : (upper ? 132.0 : -192.0)
+        let ink: Color = colors.dark ? .white : .black
+        let strong = contrast == .increased
+        let focused = emphasized == period
+        let stroke = StrokeStyle(lineWidth: focused ? 7.8 : 6.4, lineCap: .round)
+
+        return ZStack {
+            DialArc(start: start, span: span, fraction: 1)
+                .stroke(ink.opacity(strong ? 0.2 : 0.095), style: stroke)
+            if let reading = dial.reading(period), reading.age != .expired {
+                let live = reading.age == .fresh && !reduced
+                let progress = appeared || !live ? 1.0 : 0.0
+                let color = colors.color(dial.id, reading)
+                let end = endColor(upper: upper, reading: reading, base: color)
+                ZStack {
+                    DialArc(start: start, span: span, fraction: progress * reading.remaining / 100)
+                        .stroke(LinearGradient(colors: [color, end], startPoint: .leading, endPoint: .trailing),
+                                style: stroke)
+                        .animation(live ? MonitorMotion.measure : nil, value: reading.remaining)
+                    if let time = reading.timeFraction {
+                        DialArc(start: start, span: span, fraction: progress * time, radius: 0.333)
+                            .stroke(ink.opacity(strong ? 0.65 : (focused ? 0.55 : 0.36)),
+                                    style: StrokeStyle(lineWidth: 2.75, lineCap: .round))
+                            .animation(live ? MonitorMotion.measure : nil, value: reading.countdown)
+                    }
+                }
+                .animation(live ? MonitorMotion.measure : nil, value: appeared)
+                // A different cycle or a stale observation is a new reading, not a refill.
+                .id(reading.reset)
+                .id(reading.age)
+            }
+        }
+        .animation(reduced ? nil : MonitorMotion.select, value: focused)
+    }
+
+    private func endColor(upper: Bool, reading: QuotaDial.Reading, base: Color) -> Color {
+        guard colors.dark, reading.remaining > 20, reading.age == .fresh else { return base }
+        switch dial.id {
+        case .codex: return upper ? .mint : Color(red: 0.46, green: 0.94, blue: 0.37)
+        case .gemini: return upper ? Color(red: 0.45, green: 0.58, blue: 1) : .mint
+        case .partner: return upper ? .indigo : Color(red: 0.97, green: 0.58, blue: 0.91)
+        }
     }
 }
 
@@ -155,6 +194,7 @@ struct QuotaDialView: View {
     @Binding var hover: QuotaSlot?
     let focus: FocusState<QuotaSlot?>.Binding
     let open: (RateLimitWindowInfo) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
     private var colors: DialPalette { DialPalette(dark: scheme == .dark) }
 
@@ -183,7 +223,8 @@ struct QuotaDialView: View {
 
     private var identity: some View {
         VStack(spacing: 0) {
-            DialFace(dial: dial, colors: colors)
+            let slot = hover ?? focus.wrappedValue
+            DialFace(dial: dial, colors: colors, emphasized: slot?.pool == dial.id ? slot?.period : nil)
             Text(dial.id == .codex ? "Codex" : "Antigravity")
                 .font(.system(size: 18, weight: .bold, design: .rounded))
                 .padding(.top, 6)
@@ -266,12 +307,18 @@ struct QuotaDialView: View {
                         .font(.system(size: single ? 17 : (value?.age == .stale ? 12 : 15),
                                       weight: .bold, design: .rounded))
                         .foregroundStyle(tint)
+                        .rollingNumber(value?.age == .fresh ? value?.remaining : nil)
+                        .id(value?.reset)
+                        .id(value?.age)
                 }
                 .frame(width: single ? 48 : 43)
                 Rectangle().fill(.primary.opacity(0.13)).frame(width: 1, height: single ? 16 : 13)
                 Text(value?.countdown ?? "暂无读数")
                     .font(.system(size: single ? 15 : 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary.opacity(0.8))
+                    .contentTransition(.numericText(countsDown: true))
+                    .animation(reduced || value?.reset == nil ? nil : MonitorMotion.digits, value: value?.countdown)
+                    .id(value?.reset)
                     .frame(width: single ? 60 : 56, alignment: .leading)
                     .padding(.leading, 2)
             }
@@ -284,7 +331,7 @@ struct QuotaDialView: View {
         .focused(focus, equals: slot)
         .disabled(value == nil)
         .onHover { inside in
-            if inside { hover = slot }
+            if inside && value != nil { hover = slot }
             else if hover == slot { hover = nil }
         }
         .accessibilityLabel("\(dial.id.name)，\(period.name)，\(summary)")

@@ -1,5 +1,25 @@
 import Foundation
 
+/// Cumulative endpoints, shared by the used-quota bars and rings. Keeping the
+/// layers in order also keeps them inside the total as the values interpolate.
+struct QuotaFill: Equatable {
+    let total: Double
+    let known: Double
+    let local: Double
+    let hasSynced: Bool
+    let split: Bool
+
+    init(totalPercent: Double, localPercent: Double?, syncedPeersPercent: Double) {
+        total = min(1, max(0, totalPercent / 100))
+        local = min(total, max(0, (localPercent ?? totalPercent) / 100))
+        let synced = min(total - local, max(0, syncedPeersPercent / 100))
+        known = min(total, local + synced)
+        // Keep the existing half-point threshold for distinguishable segments.
+        hasSynced = synced > 0.005
+        split = hasSynced || total - local - synced > 0.005
+    }
+}
+
 enum ReadingAge {
     case fresh, stale, expired
     static let limit: TimeInterval = 1800

@@ -13,6 +13,7 @@ extension QuotaPool {
 struct CurrentQuotas: View {
     @ObservedObject var store: UsageStore
     @ViewState private var expanded: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     init(store: UsageStore, expanded: Bool = false) {
         self.store = store
@@ -30,14 +31,17 @@ struct CurrentQuotas: View {
                 Spacer()
                 if !groups.isEmpty {
                     Button {
-                        expanded.toggle()
+                        withAnimation(reduced ? nil : .smooth(duration: 0.29)) { expanded.toggle() }
                     } label: {
                         HStack(spacing: 4) {
                             Text(expanded ? "收起明细" : "用量明细")
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down").imageScale(.small)
+                            Image(systemName: "chevron.down")
+                                .imageScale(.small)
+                                .rotationEffect(.degrees(expanded ? -180 : 0))
                         }
+                        .padding(.horizontal, 5).padding(.vertical, 3)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(NavigationRowStyle(pressedScale: 0.96))
                     .foregroundStyle(.secondary)
                 }
                 Button {
@@ -121,6 +125,7 @@ struct CurrentQuotas: View {
             if recorded {
                 Text("\(Formatters.tokens(amount)) Token")
                     .font(.system(size: 17, weight: .semibold, design: .rounded))
+                    .rollingNumber(Double(amount))
             } else {
                 Text(w.isIdleFull() ? "额度可用" : "未采到用量").font(.headline)
             }
