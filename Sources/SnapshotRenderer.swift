@@ -89,6 +89,7 @@ enum SnapshotRenderer {
         }
         render(CurrentQuotas(store: store).padding(22).background(Palette.canvas),
                width: 860, height: nil, dark: false, path: "\(outDir)/quota-overview.png")
+        store.viewMode = .pro
         store.page = .quotaHistory
         render(DashboardView(store: store), width: 1220, height: 820, dark: false, path: "\(outDir)/progress-light.png")
         render(DashboardView(store: store), width: 1000, height: 660, dark: true, path: "\(outDir)/progress-dark.png")
@@ -108,6 +109,24 @@ enum SnapshotRenderer {
         try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         let store = UsageStore(autoStart: false)
         store.loadSynchronously()
+
+        // 1. Verify Default Simple View (Collapsed & Expanded Technical Details, Window & Popover, Light & Dark)
+        precondition(store.viewMode == .simple, "Simple view must be the default mode")
+        render(DashboardView(store: store), width: 1120, height: 820, dark: false, path: "\(outDir)/simple-window-light.png")
+        render(DashboardView(store: store), width: 1120, height: 820, dark: true, path: "\(outDir)/simple-window-dark.png")
+        render(SimpleDashboardView(store: store, includeExpandedPreview: true), width: 960, height: nil, dark: true,
+               path: "\(outDir)/simple-expanded-session-dark.png")
+        store.simpleListKind = .projects
+        render(SimpleDashboardView(store: store, includeExpandedPreview: true), width: 960, height: nil, dark: false,
+               path: "\(outDir)/simple-expanded-project-light.png")
+        store.simpleListKind = .sessions
+        render(PopoverView(store: store), width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/simple-popover-dark.png")
+        render(PopoverView(store: store), width: PopoverView.width, height: nil, dark: false, path: "\(outDir)/simple-popover-light.png")
+        render(CostMethodologyPopoverView(), width: 360, height: nil, dark: false, path: "\(outDir)/cost-methodology-light.png")
+
+        // 2. Switch to Pro View and verify every Pro feature & page remains intact
+        store.toggleViewMode()
+        precondition(store.viewMode == .pro, "One-click switch enters Pro view")
         renderQuotaPanels(store, outDir)
 
         for dark in [false, true] {
@@ -267,6 +286,7 @@ enum SnapshotRenderer {
             sessions: mockSessions
         )
         let multiStore = UsageStore(autoStart: false)
+        multiStore.viewMode = .pro
         multiStore.deviceAliases = ["office01": "工位 Mac"]
         multiStore.loadSynchronously(simulatedPeers: [mockPeer])
         render(SettingsView(store: multiStore, previewConnected: true, initial: .sync), width: 550, height: nil, dark: true, path: "\(outDir)/settings-connected-dark.png")
@@ -279,6 +299,10 @@ enum SnapshotRenderer {
         render(SettingsView(store: multiStore, initial: .sync), width: 550, height: nil, dark: false,
                path: "\(outDir)/settings-release.png")
         render(PopoverView(store: multiStore), width: PopoverView.width, height: nil, dark: true, path: "\(outDir)/popover-update-dark.png")
+
+        // 3. Verify switching back from Pro View to Simple View cleanly
+        store.toggleViewMode()
+        precondition(store.viewMode == .simple, "One-click switch returns to Simple view")
         exit(0)
     }
 }

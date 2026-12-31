@@ -174,19 +174,24 @@ struct PopoverView: View {
             } else if let version = store.upgradedToastVersion {
                 upgradedToastBanner(version)
             }
-            ProgressNotice(store: store, compact: true)
-            VStack(spacing: 0) {
-                if usage || groups.isEmpty {
-                    details(groups)
-                } else {
-                    QuotaBoard(store: store, compact: true)
+            if store.viewMode == .simple {
+                SimplePopoverContent(store: store, snap: snap)
+                    .revealPane(on: store.viewMode)
+            } else {
+                ProgressNotice(store: store, compact: true)
+                VStack(spacing: 0) {
+                    if usage || groups.isEmpty {
+                        details(groups)
+                    } else {
+                        QuotaBoard(store: store, compact: true)
+                    }
                 }
-            }
-            .revealPane(on: usage)
-            if let hint = googleFailoverTip() {
-                Label(hint, systemImage: "arrow.triangle.branch")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                .revealPane(on: usage)
+                if let hint = googleFailoverTip() {
+                    Label(hint, systemImage: "arrow.triangle.branch")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(.horizontal, 13).padding(.vertical, 12)
@@ -242,25 +247,21 @@ struct PopoverView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 5) {
-            if store.quotaGroups.isEmpty {
+        HStack(spacing: 6) {
+            if store.viewMode == .simple {
+                Text("Token 用量").font(.headline)
+            } else if store.quotaGroups.isEmpty {
                 Text("今日用量").font(.headline)
             } else {
                 SlidingPicker(title: "菜单栏内容", selection: $usage,
                               options: [false, true]) { $0 ? "用量明细" : "剩余额度" }
             }
             Spacer(minLength: 0)
-            if let overview = store.overview {
-                let showScan = usage || store.quotaGroups.isEmpty
-                if showScan {
-                    Text(Formatters.timeOnly.string(from: overview.generatedAt) + " 扫描")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if overview.devices.count > 1 {
-                    Text((showScan ? "· " : "") + "\(overview.devices.count) 台设备")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+            if let overview = store.overview, overview.devices.count > 1 {
+                Text("\(overview.devices.count) 台设备")
+                    .font(.caption).foregroundStyle(.secondary)
             }
+            ViewModeSwitcher(store: store, compact: true)
             iconButton("arrow.clockwise", help: "刷新用量") { store.refreshAndSync() }
                 .disabled(store.isRefreshing || store.isSyncingGist)
                 .rotationEffect(.degrees(refreshAngle))
@@ -269,9 +270,10 @@ struct PopoverView: View {
                         withAnimation(.easeInOut(duration: 0.48)) { refreshAngle += 360 }
                     }
                 }
-            iconButton("clock.arrow.circlepath", help: "额度历史") {
-                store.page = .quotaHistory
-                store.openDashboard()
+            if store.viewMode == .pro {
+                iconButton("clock.arrow.circlepath", help: "额度历史") {
+                    store.openQuotaHistoryInPro()
+                }
             }
         }
         .padding(.horizontal, 2)
@@ -367,7 +369,8 @@ struct PopoverView: View {
                 Divider().frame(height: 27)
                 stat(Formatters.percent(snap.today.cacheHitRate), "缓存命中率", snap.today.cacheHitRate)
                 Divider().frame(height: 27)
-                stat(Formatters.usd(snap.today.estCostUSD), "等效成本", snap.today.estCostUSD)
+                stat("≈" + Formatters.usd(snap.today.estCostUSD), "成本估算(非账单)", snap.today.estCostUSD)
+                    .help(CostEstimateCopy.tooltip)
             }
         }
         .padding(.horizontal, 3)
@@ -817,7 +820,9 @@ struct PopoverView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            if !usage && !store.quotaGroups.isEmpty {
+            if store.viewMode == .simple {
+                CostEstimateInfoButton(labelText: "成本估算口径")
+            } else if !usage && !store.quotaGroups.isEmpty {
                 Button { usage = true } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "chart.bar.fill")

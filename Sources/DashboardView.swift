@@ -11,18 +11,35 @@ struct DashboardView: View {
     @ViewState private var visibility = NavigationSplitViewVisibility.all
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $visibility) {
-            SidebarView(store: store)
-                .navigationSplitViewColumnWidth(min: 214, ideal: 230, max: 274)
-        } detail: {
-            DetailRouter(store: store)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        Group {
+            if store.viewMode == .simple {
+                SimpleDashboardView(store: store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                NavigationSplitView(columnVisibility: $visibility) {
+                    SidebarView(store: store)
+                        .navigationSplitViewColumnWidth(min: 214, ideal: 230, max: 274)
+                } detail: {
+                    DetailRouter(store: store)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
         }
-        .navigationTitle(store.page?.title ?? "概览")
+        .navigationTitle(store.viewMode == .simple ? "Token 用量" : (store.page?.title ?? "概览"))
         .navigationSubtitle(subtitle)
         .modifier(DashboardSearch(store: store))
         .toolbar {
-            if store.page != .quotaHistory {
+            ToolbarItem(placement: .primaryAction) {
+                Picker("视图模式", selection: $store.viewMode) {
+                    ForEach(ViewMode.allCases) { mode in
+                        Text(mode.shortLabel).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .help("切换简洁视图与专业视图（自动记住选择，⇧⌘M）")
+            }
+            if store.viewMode == .pro && store.page != .quotaHistory {
                 if visibility == .detailOnly || store.providerFilter != .all {
                     ToolbarItem(placement: .primaryAction) {
                         Picker("来源", selection: $store.providerFilter) {
@@ -41,28 +58,30 @@ struct DashboardView: View {
                     .fixedSize()
                 }
             }
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    if store.page == .quotaHistory {
-                        Button("导出额度历史 JSON…") {
-                            store.exportQuotaHistory()
-                        }
-                        .disabled(store.visibleCycles.isEmpty)
-                    } else {
-                        ForEach(UsageExportFormat.allCases) { fmt in
-                            Button(fmt.label) {
-                                store.exportData(fmt)
+            if store.viewMode == .pro {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        if store.page == .quotaHistory {
+                            Button("导出额度历史 JSON…") {
+                                store.exportQuotaHistory()
+                            }
+                            .disabled(store.visibleCycles.isEmpty)
+                        } else {
+                            ForEach(UsageExportFormat.allCases) { fmt in
+                                Button(fmt.label) {
+                                    store.exportData(fmt)
+                                }
+                            }
+                            Divider()
+                            Button("复制 Markdown 统计摘要") {
+                                store.copyMarkdownSummary()
                             }
                         }
-                        Divider()
-                        Button("复制 Markdown 统计摘要") {
-                            store.copyMarkdownSummary()
-                        }
+                    } label: {
+                        Label("导出", systemImage: "square.and.arrow.up")
                     }
-                } label: {
-                    Label("导出", systemImage: "square.and.arrow.up")
+                    .help("导出当前筛选视图数据或复制 Markdown 摘要 (⇧⌘E)")
                 }
-                .help("导出当前筛选视图数据或复制 Markdown 摘要 (⇧⌘E)")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -73,11 +92,29 @@ struct DashboardView: View {
                 .disabled(store.isRefreshing || store.isSyncingGist)
                 .help("刷新用量并同步已连接设备 (⌘R)")
             }
+            if store.viewMode == .simple {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        store.openSettingsFrontmost()
+                    } label: {
+                        Label("设置", systemImage: "gearshape")
+                    }
+                    .help("打开设置 (⌘,)")
+                }
+            }
         }
         .environment(\.locale, Locale(identifier: "zh_CN"))
     }
 
     private var subtitle: String {
+        if store.viewMode == .simple {
+            guard let ov = store.overview ?? store.snapshot else { return "正在读取本地日志…" }
+            let upd = "更新于 \(Formatters.timeOnly.string(from: ov.generatedAt))"
+            if ov.devices.count > 1 {
+                return "简洁视图 · \(ov.devices.count) 台设备 · \(upd)"
+            }
+            return "简洁视图 · \(upd)"
+        }
         guard let s = store.snapshot else { return "正在读取本地日志…" }
         let upd = "更新于 \(Formatters.timeOnly.string(from: s.generatedAt))"
         if store.page == .quotaHistory {
@@ -96,7 +133,7 @@ struct DashboardView: View {
 private struct DashboardSearch: ViewModifier {
     @ObservedObject var store: UsageStore
     @ViewBuilder func body(content: Content) -> some View {
-        if store.page == .quotaHistory {
+        if store.viewMode == .simple || store.page == .quotaHistory {
             content
         } else {
             content.searchable(text: $store.search, placement: .toolbar, prompt: "搜索项目、会话、分支、模型或 ID")
@@ -574,10 +611,12 @@ struct OverviewContent: View {
             }
             UsageMetric(title: "缓存命中率", symbol: "bolt.fill", color: .green,
                         value: Formatters.percent(s.cacheHitRate), number: s.cacheHitRate,
-                        caption: "约节省 \(Formatters.usd(s.cacheSavingsUSD))")
-            UsageMetric(title: "等效 API 成本", symbol: "dollarsign.circle.fill", color: Palette.partner,
-                        value: Formatters.usd(s.estCostUSD), number: s.estCostUSD,
-                        caption: today ? "近 7 天 \(Formatters.usd(snap.last7Days.estCostUSD))" : "按参考单价估算")
+                        caption: "预计净省 ≈\(Formatters.usd(s.cacheSavingsUSD))（非账单）")
+            UsageMetric(title: CostEstimateCopy.title, symbol: "dollarsign.circle.fill", color: Palette.partner,
+                        value: "≈" + Formatters.usd(s.estCostUSD), number: s.estCostUSD,
+                        caption: today ? "非实际账单 · 近 7 天 ≈\(Formatters.usd(snap.last7Days.estCostUSD))" : CostEstimateCopy.shortCaption,
+                        trailingAccessory: AnyView(CostEstimateInfoButton()))
+                .help(CostEstimateCopy.tooltip)
         }
     }
 
@@ -1276,11 +1315,12 @@ struct OverviewContent: View {
                                     .font(.system(size: 12, weight: .medium))
                                     .monospacedDigit()
                                     .frame(width: 52, alignment: .trailing)
-                                Text(Formatters.usd(m.cost))
+                                Text("≈" + Formatters.usd(m.cost))
                                     .font(.system(size: 11))
                                     .monospacedDigit()
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 48, alignment: .trailing)
+                                    .frame(width: 56, alignment: .trailing)
+                                    .help(CostEstimateCopy.tooltip)
                             }
                             .contentShape(Rectangle())
                         }
@@ -1443,11 +1483,12 @@ struct HourTooltip: View {
             if let onDrillDown, bin.bucket.calls > 0 {
                 Divider().opacity(0.6)
                 HStack(spacing: 6) {
-                    Text("\(bin.bucket.calls) 次 · \(Formatters.usd(bin.bucket.estCostUSD))")
+                    Text("\(bin.bucket.calls) 次 · 估算 ≈\(Formatters.usd(bin.bucket.estCostUSD))")
                         .font(.system(size: 10.5))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .help(CostEstimateCopy.tooltip)
                     Spacer(minLength: 4)
                     Button("查看会话 →") {
                         onDrillDown()
@@ -1456,7 +1497,7 @@ struct HourTooltip: View {
                     .font(.system(size: 11, weight: .semibold))
                 }
             } else {
-                Text(bin.bucket.calls > 0 ? "\(bin.bucket.calls) 次调用 · \(Formatters.usd(bin.bucket.estCostUSD))" : "该时段无调用")
+                Text(bin.bucket.calls > 0 ? "\(bin.bucket.calls) 次 · 估算 ≈\(Formatters.usd(bin.bucket.estCostUSD))（非账单）" : "该时段无调用")
                     .font(.system(size: 10.5))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -1515,11 +1556,12 @@ struct DayTooltip: View {
             if let onDrillDown, point.bucket.calls > 0 {
                 Divider().opacity(0.6)
                 HStack(spacing: 6) {
-                    Text("\(point.bucket.calls) 次 · \(Formatters.usd(point.bucket.estCostUSD))")
+                    Text("\(point.bucket.calls) 次 · 估算 ≈\(Formatters.usd(point.bucket.estCostUSD))")
                         .font(.system(size: 10.5))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .help(CostEstimateCopy.tooltip)
                     Spacer(minLength: 4)
                     Button("查看会话 →") {
                         onDrillDown()
@@ -1528,7 +1570,7 @@ struct DayTooltip: View {
                     .font(.system(size: 11, weight: .semibold))
                 }
             } else {
-                Text(point.bucket.calls > 0 ? "\(point.bucket.calls) 次调用 · \(Formatters.usd(point.bucket.estCostUSD))" : "当日无调用")
+                Text(point.bucket.calls > 0 ? "\(point.bucket.calls) 次 · 估算 ≈\(Formatters.usd(point.bucket.estCostUSD))（非账单）" : "当日无调用")
                     .font(.system(size: 10.5))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -1612,10 +1654,13 @@ struct ProjectsPage: View {
                     }
                     .width(min: 60, ideal: 62, max: 82)
 
-                    TableColumn("等效成本", value: \.cost) { r in
-                        Text(Formatters.usd(r.cost)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                    TableColumn("成本估算", value: \.cost) { r in
+                        Text("≈" + Formatters.usd(r.cost))
+                            .monospacedDigit()
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .help(CostEstimateCopy.tooltip)
                     }
-                    .width(min: 60, ideal: 62, max: 88)
+                    .width(min: 68, ideal: 74, max: 96)
 
                     TableColumn("明细") { r in
                         Button("会话 →") {
@@ -1970,13 +2015,14 @@ struct SessionInspectorPane: View {
                         miniStat(
                             title: "缓存命中率",
                             value: Formatters.percent(session.bucket.cacheHitRate),
-                            sub: "省 \(Formatters.usd(session.bucket.cacheSavingsUSD))"
+                            sub: "预计净省 ≈\(Formatters.usd(session.bucket.cacheSavingsUSD))"
                         )
                         miniStat(
-                            title: "等效成本",
-                            value: Formatters.usd(session.bucket.estCostUSD),
-                            sub: session.primaryModel
+                            title: CostEstimateCopy.title,
+                            value: "≈" + Formatters.usd(session.bucket.estCostUSD),
+                            sub: "非实际账单 · \(session.primaryModel)"
                         )
+                        .help(CostEstimateCopy.tooltip)
                     }
                 }
 
@@ -2079,7 +2125,7 @@ struct SessionInspectorPane: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(Formatters.usd(pt.costUSD))
+                        Text("≈" + Formatters.usd(pt.costUSD))
                             .fontWeight(.medium)
                             .foregroundStyle(accent)
                     }
@@ -2243,7 +2289,7 @@ struct SessionInspectorPane: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(Formatters.usd(pt.costUSD))
+                        Text("≈" + Formatters.usd(pt.costUSD))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
@@ -2294,6 +2340,21 @@ struct SessionInspectorPane: View {
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.035)))
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                CostEstimateBadge(compact: true)
+                Spacer()
+                CostEstimateInfoButton(labelText: "查看估算公式")
+            }
+            Text("成本按模型公开 API 单价对新增输入、缓存读写与含推理输出折算，非实际账单。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.025)))
 
         if let speed = speedTotals, (speed.fastCalls > 0 || speed.standardTokens > 0 || speed.ultrafastTokens > 0) {
             VStack(alignment: .leading, spacing: 6) {
@@ -2438,10 +2499,13 @@ struct ModelsPage: View {
                     }
                     .width(min: 60, ideal: 62, max: 82)
 
-                    TableColumn("等效成本", value: \.cost) { r in
-                        Text(Formatters.usd(r.cost)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                    TableColumn("成本估算", value: \.cost) { r in
+                        Text("≈" + Formatters.usd(r.cost))
+                            .monospacedDigit()
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .help(CostEstimateCopy.tooltip)
                     }
-                    .width(min: 60, ideal: 62, max: 88)
+                    .width(min: 68, ideal: 74, max: 96)
 
                     TableColumn("明细") { r in
                         Button("会话 →") {

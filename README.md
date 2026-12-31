@@ -2,6 +2,11 @@
 
 原生 SwiftUI + Swift Charts macOS 菜单栏与桌面应用，支持统一监控 **OpenAI（Codex 含历史归档）**、**Google（Antigravity 桌面端 + CLI、Gemini CLI）** 与 **Anthropic（Claude Code）** 的本机及多机共享 Token 消耗、账号额度周期与会话上下文诊断。
 
+## v1.18.0 · 默认简洁视图、专业视图一键切换与成本估算口径
+
+- **默认简洁视图与专业视图一键切换**　首次启动默认进入**简洁视图**，聚焦剩余额度、重置倒计时与具体时刻、今日用量及单张近期趋势图；底部简洁列表默认只显示**名称、用量和最近使用时间**，点选任意行原地展开来源、模型、分支、上下文窗口、缓存命中与成本估算等完整技术详情。主窗口工具栏、菜单栏面板顶部、设置页或快捷键 `⇧⌘M` 均可一键切换到**专业视图**并自动记住选择，完整保留额度历史、项目、会话、模型、多维筛选、缓存、成本与导出功能。
+- **等效 API 成本估算声明与计算口径**　所有界面与导出报表统一将成本标注为**「API 成本估算 · 非实际账单」**（`≈$...`），并提供可点击的口径说明弹窗：按 `pricing.json` 公开单价对 `新增输入 + 缓存读取 + 缓存写入 + 输出（含思维链推理不重复累加）` 折算，订阅套餐内调用不按此金额额外扣费。
+
 ## v1.17.0 · 多数据源统计、全源续读加速与诊断报表
 
 - **扩展数据源与额度隔离**　新增只读采集 **Claude Code**（`~/.claude/projects/**/*.jsonl`，按 `message.id` 流式去重与子代理识别）与 **Gemini CLI**（`~/.gemini/tmp/*/chats/*.json`，还原 `.project_root` 工作区并精确计入 `thoughts` 推理输出）。可在「设置 → 数据 → 数据来源」独立开关；侧边栏与图表在存在对应会话时自动展示。两类独立 CLI 仅计入 Token、缓存与等效成本，不混入 Codex 或 Antigravity 的账号共享额度校准与缩水提醒。
@@ -195,8 +200,9 @@ Sources/
   UsageExporter.swift     # JSON / CSV (UTF-8 BOM) / Markdown 脱敏报表导出
   CodexQuota.swift        # Codex 账号额度查询、独立缓存与 Pro 周窗口识别
   SessionCache.swift      # 逐日志 SQLite WAL 缓存与全源增量续读状态
-  UsageStore.swift        # 状态管理、定时刷新、下钻与同步/升级编排
-  DashboardView.swift     # 主窗口（侧边栏、概览图表、项目/会话/模型页与诊断抽屉）
+  UsageStore.swift        # 状态管理、简洁/专业视图模式记忆、定时刷新、下钻与同步/升级编排
+  SimpleViews.swift       # 默认简洁视图、可展开技术详情列表与成本估算口径说明弹窗
+  DashboardView.swift     # 主窗口（简洁/专业双模式、侧边栏、概览图表、项目/会话/模型页与诊断抽屉）
   PopoverView.swift       # 状态栏图标与下拉面板
   SettingsView.swift      # 设置窗口（显示、多机同步、设备管理与在线升级）
   GistSyncService.swift   # GitHub Secret Gist 同步客户端与脱敏处理

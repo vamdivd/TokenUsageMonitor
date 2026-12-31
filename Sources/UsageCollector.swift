@@ -2592,8 +2592,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
         var todayHourly = (0..<24).map { HourBin(hour: $0) }
         var byModel: [String: (prov: String, model: String, bucket: UsageBucket)] = [:]
         var byTodayModel: [String: (prov: String, model: String, bucket: UsageBucket)] = [:]
-        var byProject: [String: (path: String, provs: Set<String>, sessions: Int, codex: Int64, provTok: [String: Int64], bucket: UsageBucket)] = [:]
-        var byTodayProject: [String: (path: String, provs: Set<String>, sessions: Set<String>, codex: Int64, provTok: [String: Int64], bucket: UsageBucket)] = [:]
+        var byProject: [String: (path: String, provs: Set<String>, sessions: Int, codex: Int64, provTok: [String: Int64], lastUpd: Date, bucket: UsageBucket)] = [:]
+        var byTodayProject: [String: (path: String, provs: Set<String>, sessions: Set<String>, codex: Int64, provTok: [String: Int64], lastUpd: Date, bucket: UsageBucket)] = [:]
         var byDevice: [String: (name: String, rawName: String, platform: String, isLocal: Bool, sessions: Int, tokens: Int64, lastUpd: Date, syncedAt: Date)] = [:]
         for pm in scanResult.peerMetas {
             byDevice[pm.deviceId] = (pm.deviceName, pm.rawDeviceName, pm.platform, false, 0, 0, pm.exportedAt, pm.exportedAt)
@@ -2706,12 +2706,13 @@ final class UsageCollectorEngine: @unchecked Sendable {
                     tme.bucket.add(ev, cost: cost, savings: savings)
                     byTodayModel[tmk] = tme
 
-                    var tpe = byTodayProject[item.project] ?? (item.projectPath, [], [], 0, [:], UsageBucket())
+                    var tpe = byTodayProject[item.project] ?? (item.projectPath, [], [], 0, [:], .distantPast, UsageBucket())
                     if tpe.path.isEmpty { tpe.path = item.projectPath }
                     tpe.provs.insert(prov)
                     tpe.sessions.insert("\(prov):\(item.parsed.sessionId)")
                     if prov == "codex" { tpe.codex += ev.totalTokens }
                     tpe.provTok[prov, default: 0] += ev.totalTokens
+                    if ev.timestamp > tpe.lastUpd { tpe.lastUpd = ev.timestamp }
                     tpe.bucket.add(ev, cost: cost, savings: savings)
                     byTodayProject[item.project] = tpe
                 }
@@ -2741,11 +2742,12 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 me.bucket.add(ev, cost: cost, savings: savings)
                 byModel[mk] = me
 
-                var pe = byProject[item.project] ?? (item.projectPath, [], 0, 0, [:], UsageBucket())
+                var pe = byProject[item.project] ?? (item.projectPath, [], 0, 0, [:], .distantPast, UsageBucket())
                 if pe.path.isEmpty { pe.path = item.projectPath }
                 pe.provs.insert(prov)
                 if prov == "codex" { pe.codex += ev.totalTokens }
                 pe.provTok[prov, default: 0] += ev.totalTokens
+                if ev.timestamp > pe.lastUpd { pe.lastUpd = ev.timestamp }
                 pe.bucket.add(ev, cost: cost, savings: savings)
                 byProject[item.project] = pe
 
@@ -2806,10 +2808,16 @@ final class UsageCollectorEngine: @unchecked Sendable {
             }
         }
 
-        let projects = byProject.map { ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >), sessionCount: $0.value.sessions, codexTokens: $0.value.codex, providerTokens: $0.value.provTok, bucket: $0.value.bucket) }
-            .sorted { $0.totalTokens > $1.totalTokens }
-        let todayProjects = byTodayProject.map { ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >), sessionCount: $0.value.sessions.count, codexTokens: $0.value.codex, providerTokens: $0.value.provTok, bucket: $0.value.bucket) }
-            .sorted { $0.totalTokens > $1.totalTokens }
+        let projects = byProject.map {
+            ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >),
+                       sessionCount: $0.value.sessions, codexTokens: $0.value.codex,
+                       providerTokens: $0.value.provTok, lastUpdated: $0.value.lastUpd, bucket: $0.value.bucket)
+        }.sorted { $0.totalTokens > $1.totalTokens }
+        let todayProjects = byTodayProject.map {
+            ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >),
+                       sessionCount: $0.value.sessions.count, codexTokens: $0.value.codex,
+                       providerTokens: $0.value.provTok, lastUpdated: $0.value.lastUpd, bucket: $0.value.bucket)
+        }.sorted { $0.totalTokens > $1.totalTokens }
         let models = byModel.values.map { ModelRow(provider: $0.prov, model: $0.model, bucket: $0.bucket) }
             .sorted { $0.totalTokens > $1.totalTokens }
         let todayModels = byTodayModel.values.map { ModelRow(provider: $0.prov, model: $0.model, bucket: $0.bucket) }

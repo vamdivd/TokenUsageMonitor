@@ -38,13 +38,21 @@ struct SettingsView: View {
 
     private var general: some View {
         Form {
-            Section("外观") {
-                Picker("显示内容", selection: $store.menuBarStyle) {
+            Section {
+                Picker("界面视图", selection: $store.viewMode) {
+                    ForEach(ViewMode.allCases) { Text($0.settingsLabel).tag($0) }
+                }
+                Picker("菜单栏显示", selection: $store.menuBarStyle) {
                     ForEach(MenuBarDisplayStyle.allCases) { Text($0.label).tag($0) }
                 }
                 Picker("Dock 与 ⌘Tab", selection: $store.dockMode) {
                     ForEach(DockVisibilityMode.allCases) { Text($0.label).tag($0) }
                 }
+            } header: {
+                Text("外观")
+            } footer: {
+                Text("简洁视图默认突出剩余额度、重置时间、今日用量与近期趋势；可随时在主窗口工具栏或菜单栏一键切换专业视图，系统会自动记住选择。")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
             Section {
                 Toggle("监控 Claude & GPT 共享额度", isOn: Binding(
@@ -95,7 +103,8 @@ struct SettingsView: View {
             .onAppear { store.checkNotificationStatus() }
 
             Section("导航") {
-                LabeledContent("切换页面", value: "⌘1 至 ⌘5")
+                LabeledContent("切换简洁 / 专业视图", value: "⇧⌘M")
+                LabeledContent("切换专业页面", value: "⌘1 至 ⌘5")
                 LabeledContent("刷新用量", value: "⌘R")
             }
         }
@@ -194,8 +203,8 @@ struct SettingsView: View {
                 Text("Claude Code 与 Gemini CLI 仅统计 Token、缓存与等效成本，不混入 Codex 或 Antigravity 的共享额度校准。")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
-            Section("单价与导出") {
-                LabeledContent("参考单价") {
+            Section {
+                LabeledContent("API 参考单价") {
                     Button("编辑 pricing.json…") { store.openPricingFile() }
                 }
                 LabeledContent("导出与报表") {
@@ -208,6 +217,11 @@ struct SettingsView: View {
                     }
                     .fixedSize()
                 }
+            } header: {
+                Text("单价与导出")
+            } footer: {
+                Text("\(CostEstimateCopy.summary)\(CostEstimateCopy.formula)。")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)

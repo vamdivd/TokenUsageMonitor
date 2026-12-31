@@ -614,6 +614,30 @@ import SQLite3
         let mdText = UsageExporter.markdownReport(snapshot: aggAll, daysWindow: .d30, providerFilter: .all)
         expect(mdText.contains("Anthropic · Claude Code") && mdText.contains("Google · Gemini CLI"),
                "Markdown report summarizes active extra sources")
+        expect(mdText.contains("非实际账单") && mdText.contains("估算公式") && csvText.contains("API成本估算USD(非账单)"),
+               "Exports explicitly label API cost as an estimate and explain calculation methodology")
+        let jsonData = try UsageExporter.exportJSON(snapshot: aggAll, daysWindow: .d30, providerFilter: .all, deviceFilter: "all")
+        let jsonObj = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+        expect(jsonObj?["cost_is_estimate"] as? Bool == true &&
+               (jsonObj?["cost_disclaimer"] as? String)?.contains("非服务商实际账单") == true &&
+               (jsonObj?["cost_formula"] as? String)?.contains("1,000,000") == true,
+               "JSON export documents cost estimation methodology")
+
+        // 6. Default Simple View & remembered ViewMode persistence + ProjectRow.lastUpdated
+        let viewSuite = "TokenUsageTests.ViewMode." + UUID().uuidString
+        let viewDefaults = UserDefaults(suiteName: viewSuite)!
+        defer { viewDefaults.removePersistentDomain(forName: viewSuite) }
+        expect(ViewMode.load(from: viewDefaults) == .simple, "Simple view is the default when unset")
+        ViewMode.pro.save(to: viewDefaults)
+        expect(ViewMode.load(from: viewDefaults) == .pro, "Switching to Pro view persists across launches")
+        ViewMode.simple.save(to: viewDefaults)
+        expect(ViewMode.load(from: viewDefaults) == .simple, "Switching back to Simple view persists across launches")
+        viewDefaults.set("invalid_mode", forKey: ViewMode.defaultsKey)
+        expect(ViewMode.load(from: viewDefaults) == .simple, "Corrupt preference safely falls back to Simple view")
+
+        let alphaProj = aggAll.projects.first { $0.project == "alphagate" }
+        expect(alphaProj != nil && alphaProj!.lastUpdated > .distantPast,
+               "ProjectRow tracks most recent activity timestamp for Simple list")
     }
 
     static func main() async throws {

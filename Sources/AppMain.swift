@@ -86,8 +86,15 @@ struct TokenUsageApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandMenu("前往") {
+                Button(store.viewMode == .simple ? "切换到专业视图" : "切换到简洁视图") {
+                    store.toggleViewMode()
+                    store.openDashboard()
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                Divider()
                 ForEach(Array(SidebarPage.allCases.enumerated()), id: \.element) { index, page in
                     Button(page.title) {
+                        store.viewMode = .pro
                         store.page = page
                         store.openDashboard()
                     }

@@ -98,6 +98,7 @@ final class UsageStore: ObservableObject {
         if slot.pool != .codex, boardGooglePool != slot.pool { boardGooglePool = slot.pool }
         selectedTrend = slot
         if openWindow {
+            viewMode = .pro
             page = .overview
             openDashboard()
         }
@@ -158,6 +159,14 @@ final class UsageStore: ObservableObject {
     @Published var search: String = "" { didSet { scheduleSearch() } }
 
     // UI state shared by windows and the menu bar.
+    @Published var viewMode: ViewMode {
+        didSet {
+            guard viewMode != oldValue else { return }
+            if liveMode { viewMode.save() }
+        }
+    }
+    @Published var simpleListKind: SimpleListKind = .sessions
+    @Published var simpleTrendScope: SimpleTrendScope = .weekDaily
     @Published var page: SidebarPage? = .overview
     @Published var chartMode: ChartStackMode = .provider
     @Published var preferredGooglePool: QuotaPool?
@@ -385,6 +394,7 @@ final class UsageStore: ObservableObject {
         self.gistId = d.string(forKey: "syncGistId") ?? ""
         self.githubToken = autoStart ? LocalTokenStore.loadToken() : ""
         self.githubUsername = d.string(forKey: "syncGithubUsername") ?? ""
+        self.viewMode = ViewMode.load(from: d)
         let savedEpoch = d.double(forKey: "lastGistSyncEpoch")
         if savedEpoch > 0 {
             self.lastGistSyncDate = Date(timeIntervalSince1970: savedEpoch)
@@ -588,6 +598,7 @@ final class UsageStore: ObservableObject {
         historyPool = pool
         if let period = QuotaPeriod(rawValue: window.windowMinutes) { historyPeriod = period }
         selectedCycleID = cycle?.id
+        viewMode = .pro
         page = .quotaHistory
         if openWindow { openDashboard() }
     }
@@ -711,7 +722,42 @@ final class UsageStore: ObservableObject {
 
     // MARK: Drill-Down & Session Context Inspector Helpers
 
+    func toggleViewMode() {
+        viewMode = (viewMode == .simple) ? .pro : .simple
+    }
+
+    func openSessionInProInspector(_ session: SessionRow) {
+        clearSessionDrillFilters()
+        providerFilter = .all
+        deviceFilter = "all"
+        search = ""
+        if daysWindow == .d1 && !Formatters.calendarUTC8.isDateInToday(session.updatedAt) {
+            daysWindow = .d30
+        }
+        viewMode = .pro
+        page = .sessions
+        selectedSessionId = session.id
+        openDashboard()
+    }
+
+    func openProjectInPro(_ projectName: String) {
+        providerFilter = .all
+        deviceFilter = "all"
+        search = ""
+        if daysWindow == .d1 { daysWindow = .d30 }
+        viewMode = .pro
+        drillDownToProject(projectName)
+        openDashboard()
+    }
+
+    func openQuotaHistoryInPro() {
+        viewMode = .pro
+        page = .quotaHistory
+        openDashboard()
+    }
+
     func openDashboardAndDrillToProject(_ projectName: String, todayOnly: Bool) {
+        viewMode = .pro
         if todayOnly {
             dayFilter = Formatters.calendarUTC8.startOfDay(for: Date())
         } else {
@@ -724,11 +770,13 @@ final class UsageStore: ObservableObject {
     }
 
     func openDashboardAndDrillToDay(_ date: Date) {
+        viewMode = .pro
         drillDownToDay(date)
         openDashboard()
     }
 
     func openDashboardAndDrillToHour(_ hour: Int) {
+        viewMode = .pro
         drillDownToTodayHour(hour)
         openDashboard()
     }
@@ -1532,6 +1580,7 @@ final class UsageStore: ObservableObject {
         historyPeriod = period
         selectedCycleID = visibleCycles.first { abs($0.reset.timeIntervalSince(reset)) <= 60 }?.id
             ?? "\(pool.rawValue)-\(period.rawValue)-\(reset.timeIntervalSince1970)"
+        viewMode = .pro
         page = .quotaHistory
         progressJump &+= 1
         if openWindow { openDashboard() }

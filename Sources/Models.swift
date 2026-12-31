@@ -153,6 +153,60 @@ enum DockVisibilityMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum ViewMode: String, CaseIterable, Identifiable {
+    case simple = "simple"
+    case pro = "pro"
+
+    static let defaultsKey = "interfaceViewMode"
+
+    var id: String { rawValue }
+    var shortLabel: String { self == .simple ? "简洁" : "专业" }
+    var title: String { self == .simple ? "简洁视图" : "专业视图" }
+    var settingsLabel: String { self == .simple ? "简洁视图（默认）" : "专业视图（完整分析）" }
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let parsed = Self(rawValue: raw) else {
+            return .simple
+        }
+        return parsed
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
+
+enum SimpleListKind: String, CaseIterable, Identifiable {
+    case sessions = "sessions"
+    case projects = "projects"
+    var id: String { rawValue }
+    var label: String { self == .sessions ? "最近会话" : "活跃项目" }
+}
+
+enum SimpleTrendScope: String, CaseIterable, Identifiable {
+    case weekDaily = "week_daily"
+    case todayHourly = "today_hourly"
+    var id: String { rawValue }
+    var label: String { self == .weekDaily ? "近 7 天" : "今日分时" }
+}
+
+enum CostEstimateCopy {
+    static let badge = "估算 · 非实际账单"
+    static let shortCaption = "非实际账单 · 按公开 API 单价折算"
+    static let title = "API 成本估算"
+    static let fullTitle = "等效 API 成本估算（非实际账单）"
+    static let summary = "此金额为按公开 API 参考单价折算的等效估算值，并非服务商实际账单。ChatGPT / Codex 与 Antigravity 订阅套餐内的调用通常包含在套餐额度中，不会按此金额额外扣费。"
+    static let formula = "估算公式 = (新增输入 × 输入单价 + 缓存读取 × 缓存读单价 + 缓存写入 × 缓存写单价 + 含推理输出 × 输出单价) ÷ 1,000,000"
+    static let bullets: [String] = [
+        "新增输入：扣除缓存读取与缓存写入后的未命中输入 Token，按模型标准输入单价折算。",
+        "缓存读写：分别按 Prompt Caching 读取折扣价与写入单价计算；「缓存节省」为读取折扣减去写入溢价后的净节省估算。",
+        "输出（含思维链推理）：可见输出与思维链/推理 Token 合计（不重复累加），统一按模型输出单价折算。",
+        "单价来源：读取内置或自定义的 pricing.json（USD / 1M Tokens），按模型名最长子串匹配，未收录型号回退默认参考价；不含批处理折扣、促销赠金、税费与汇率差异。"
+    ]
+    static let tooltip = "\(summary)\n\(formula)"
+}
+
 enum PopoverPane: String, CaseIterable {
     case trend = "趋势", sources = "来源", projects = "项目"
 }
@@ -589,6 +643,7 @@ struct ProjectRow: Identifiable {
     let sessionCount: Int
     var codexTokens: Int64 = 0
     var providerTokens: [String: Int64] = [:]
+    var lastUpdated: Date = .distantPast
     let bucket: UsageBucket
 
     var totalTokens: Int64 { bucket.totalTokens }

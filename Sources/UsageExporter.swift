@@ -137,6 +137,9 @@ enum UsageExporter {
             "provider": providerFilter.rawValue,
             "device_filter": deviceFilter,
             "matched_sessions": snap.matchedSessions,
+            "cost_is_estimate": true,
+            "cost_disclaimer": CostEstimateCopy.summary,
+            "cost_formula": CostEstimateCopy.formula,
             "summary": bucketJSON(snap.summary),
             "today": bucketJSON(snap.today),
             "codex": bucketJSON(snap.codexBucket),
@@ -177,7 +180,7 @@ enum UsageExporter {
         var rows: [[String]] = [[
             "最近活跃(UTC+8)", "来源", "标签", "项目", "项目路径", "Git分支", "会话标题", "会话ID",
             "设备", "主要模型", "自动/子代理", "调用次数", "总Token", "新增输入", "缓存读取",
-            "缓存写入", "输出", "推理", "峰值上下文", "上下文窗口", "缓存命中率%", "等效成本USD"
+            "缓存写入", "输出", "推理", "峰值上下文", "上下文窗口", "缓存命中率%", "API成本估算USD(非账单)"
         ]]
         let iso = DateFormatter()
         iso.calendar = Formatters.calendarUTC8
@@ -216,7 +219,7 @@ enum UsageExporter {
     static func exportProjectsCSV(snapshot snap: DashboardSnapshot) -> Data {
         var rows: [[String]] = [[
             "项目", "项目路径", "来源", "会话数", "调用次数", "总Token",
-            "新增输入", "缓存读取", "缓存写入", "输出", "推理", "缓存命中率%", "等效成本USD"
+            "新增输入", "缓存读取", "缓存写入", "输出", "推理", "缓存命中率%", "API成本估算USD(非账单)"
         ]]
         for p in snap.projects {
             rows.append([
@@ -241,7 +244,7 @@ enum UsageExporter {
     static func exportModelsCSV(snapshot snap: DashboardSnapshot) -> Data {
         var rows: [[String]] = [[
             "来源", "模型", "调用次数", "总Token", "新增输入", "缓存读取",
-            "缓存写入", "输出", "推理", "缓存命中率%", "等效成本USD"
+            "缓存写入", "输出", "推理", "缓存命中率%", "API成本估算USD(非账单)"
         ]]
         for m in snap.models {
             rows.append([
@@ -265,7 +268,7 @@ enum UsageExporter {
         if daysWindow == .d1 {
             var rows: [[String]] = [[
                 "时段(UTC+8)", "总Token", "Codex", "Antigravity", "ClaudeCode", "GeminiCLI",
-                "调用次数", "新增输入", "缓存读取", "输出", "等效成本USD"
+                "调用次数", "新增输入", "缓存读取", "输出", "API成本估算USD(非账单)"
             ]]
             for h in snap.hourly {
                 rows.append([
@@ -286,7 +289,7 @@ enum UsageExporter {
         } else {
             var rows: [[String]] = [[
                 "日期(UTC+8)", "总Token", "Codex", "Antigravity", "ClaudeCode", "GeminiCLI",
-                "调用次数", "新增输入", "缓存读取", "输出", "等效成本USD"
+                "调用次数", "新增输入", "缓存读取", "输出", "API成本估算USD(非账单)"
             ]]
             for d in snap.dailySeries {
                 rows.append([
@@ -318,8 +321,10 @@ enum UsageExporter {
         lines.append("")
         lines.append("- 生成时间：\(Formatters.dayFormatter.string(from: snap.generatedAt)) \(Formatters.timeOnly.string(from: snap.generatedAt)) (UTC+8)")
         lines.append("- 总 Token：**\(Formatters.tokens(s.totalTokens))**（\(Formatters.integer(s.calls)) 次调用 · \(snap.matchedSessions) 个会话）")
-        lines.append("- 缓存命中率：**\(Formatters.percent(s.cacheHitRate))**（约节省 \(Formatters.usd(s.cacheSavingsUSD))）")
-        lines.append("- 等效 API 成本：**\(Formatters.usd(s.estCostUSD))**")
+        lines.append("- 缓存命中率：**\(Formatters.percent(s.cacheHitRate))**（预计净省 ≈\(Formatters.usd(s.cacheSavingsUSD))，非实际账单）")
+        lines.append("- 等效 API 成本估算：**≈\(Formatters.usd(s.estCostUSD))**（按公开参考单价折算，非实际账单）")
+        lines.append("")
+        lines.append("> **成本估算口径**：\(CostEstimateCopy.summary)\(CostEstimateCopy.formula)。")
         lines.append("")
 
         let sources: [(String, UsageBucket, Int)] = [
@@ -332,10 +337,10 @@ enum UsageExporter {
         if !sources.isEmpty {
             lines.append("## 来源构成")
             lines.append("")
-            lines.append("| 来源 | 会话数 | 调用次数 | 总 Token | 缓存命中率 | 等效成本 |")
+            lines.append("| 来源 | 会话数 | 调用次数 | 总 Token | 缓存命中率 | API 成本估算(非账单) |")
             lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
             for (name, b, cnt) in sources {
-                lines.append("| \(name) | \(cnt) | \(Formatters.integer(b.calls)) | \(Formatters.tokens(b.totalTokens)) | \(Formatters.percent(b.cacheHitRate)) | \(Formatters.usd(b.estCostUSD)) |")
+                lines.append("| \(name) | \(cnt) | \(Formatters.integer(b.calls)) | \(Formatters.tokens(b.totalTokens)) | \(Formatters.percent(b.cacheHitRate)) | ≈\(Formatters.usd(b.estCostUSD)) |")
             }
             lines.append("")
         }
@@ -344,11 +349,11 @@ enum UsageExporter {
         if !topProjects.isEmpty {
             lines.append("## 活跃项目 Top \(topProjects.count)")
             lines.append("")
-            lines.append("| 项目 | 会话数 | 调用次数 | 总 Token | 缓存命中率 | 等效成本 |")
+            lines.append("| 项目 | 会话数 | 调用次数 | 总 Token | 缓存命中率 | API 成本估算(非账单) |")
             lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
             for p in topProjects {
                 let cleanProj = p.project.replacingOccurrences(of: "|", with: "\\|")
-                lines.append("| \(cleanProj) | \(p.sessionCount) | \(Formatters.integer(p.calls)) | \(Formatters.tokens(p.totalTokens)) | \(Formatters.percent(p.hitRate)) | \(Formatters.usd(p.cost)) |")
+                lines.append("| \(cleanProj) | \(p.sessionCount) | \(Formatters.integer(p.calls)) | \(Formatters.tokens(p.totalTokens)) | \(Formatters.percent(p.hitRate)) | ≈\(Formatters.usd(p.cost)) |")
             }
             lines.append("")
         }
@@ -357,11 +362,11 @@ enum UsageExporter {
         if !topModels.isEmpty {
             lines.append("## 主要模型 Top \(topModels.count)")
             lines.append("")
-            lines.append("| 来源 | 模型 | 调用次数 | 总 Token | 缓存命中率 | 等效成本 |")
+            lines.append("| 来源 | 模型 | 调用次数 | 总 Token | 缓存命中率 | API 成本估算(非账单) |")
             lines.append("| --- | --- | ---: | ---: | ---: | ---: |")
             for m in topModels {
                 let cleanMod = m.model.replacingOccurrences(of: "|", with: "\\|")
-                lines.append("| \(m.provider) | \(cleanMod) | \(Formatters.integer(m.calls)) | \(Formatters.tokens(m.totalTokens)) | \(Formatters.percent(m.hitRate)) | \(Formatters.usd(m.cost)) |")
+                lines.append("| \(m.provider) | \(cleanMod) | \(Formatters.integer(m.calls)) | \(Formatters.tokens(m.totalTokens)) | \(Formatters.percent(m.hitRate)) | ≈\(Formatters.usd(m.cost)) |")
             }
             lines.append("")
         }

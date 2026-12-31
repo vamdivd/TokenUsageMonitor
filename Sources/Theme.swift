@@ -207,12 +207,16 @@ struct UsageMetric: View {
     var number: Double? = nil
     let caption: String
     var isPrimary = false
+    var trailingAccessory: AnyView? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: symbol).foregroundStyle(color).accessibilityHidden(true)
                 Text(title).foregroundStyle(.secondary)
+                if let trailingAccessory {
+                    trailingAccessory
+                }
             }
             .font(.system(size: 12, weight: .medium))
             HStack(alignment: .firstTextBaseline, spacing: 5) {
