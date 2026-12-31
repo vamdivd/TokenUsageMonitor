@@ -1,14 +1,43 @@
 import Foundation
 
 enum ProviderFilter: String, CaseIterable, Identifiable {
-    case all, codex, antigravity
+    case all
+    case codex
+    case antigravity
+    case claude
+    case geminiCLI = "gemini-cli"
     var id: String { rawValue }
     var label: String {
         switch self {
         case .all: return "全部来源"
         case .codex: return "Codex"
         case .antigravity: return "Antigravity"
+        case .claude: return "Claude Code"
+        case .geminiCLI: return "Gemini CLI"
         }
+    }
+    var companyLabel: String {
+        switch self {
+        case .all: return "全部"
+        case .codex: return "OpenAI"
+        case .antigravity, .geminiCLI: return "Google"
+        case .claude: return "Anthropic"
+        }
+    }
+}
+
+enum ExtraSourcePreference {
+    static let claudeKey = "monitorClaudeCodeUsage"
+    static let geminiCLIKey = "monitorGeminiCLIUsage"
+
+    static var claudeEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: claudeKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: claudeKey) }
+    }
+
+    static var geminiCLIEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: geminiCLIKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: geminiCLIKey) }
     }
 }
 
@@ -195,7 +224,7 @@ struct UsageEvent: Codable {
     var totalTokens: Int64 { totalInput + output }
 }
 
-struct RateLimitWindowInfo: Codable {
+struct RateLimitWindowInfo: Codable, Equatable {
     let usedPercent: Double
     let windowMinutes: Int
     let resetsAt: Date?
@@ -269,7 +298,7 @@ struct RateLimitWindowInfo: Codable {
     }
 }
 
-struct RateLimitSnapshot: Codable {
+struct RateLimitSnapshot: Codable, Equatable {
     let observedAt: Date
     let planType: String
     let limitName: String
@@ -411,9 +440,13 @@ struct SessionStepPoint: Identifiable {
     let timestamp: Date
     let model: String
     let contextTokens: Int64
+    var contextDelta: Int64 = 0
     let uncachedInput: Int64
     let cacheRead: Int64
+    var cacheWrite: Int64 = 0
     let output: Int64
+    var reasoning: Int64 = 0
+    var speed: CodexSpeed? = nil
     let costUSD: Double
 }
 
@@ -470,6 +503,7 @@ struct ScanResult {
     let elapsedMs: Double
     var quotaReadings: [QuotaReading] = []
     var statistics = ScanStatistics()
+    var dataRevision: UInt64 = 0
 }
 
 // MARK: - Aggregates
@@ -509,7 +543,19 @@ struct DailyPoint: Identifiable {
     let dateString: String
     var codexTokens: Int64 = 0
     var agyTokens: Int64 = 0
+    var claudeTokens: Int64 = 0
+    var geminiCLITokens: Int64 = 0
     var bucket = UsageBucket()
+
+    func tokens(for provider: String) -> Int64 {
+        switch provider {
+        case "codex": return codexTokens
+        case "antigravity": return agyTokens
+        case "claude": return claudeTokens
+        case "gemini-cli": return geminiCLITokens
+        default: return 0
+        }
+    }
 }
 
 struct HourBin: Identifiable {
@@ -517,10 +563,22 @@ struct HourBin: Identifiable {
     let hour: Int
     var codexTokens: Int64 = 0
     var agyTokens: Int64 = 0
+    var claudeTokens: Int64 = 0
+    var geminiCLITokens: Int64 = 0
     var bucket = UsageBucket()
-    var total: Int64 { codexTokens + agyTokens }
+    var total: Int64 { codexTokens + agyTokens + claudeTokens + geminiCLITokens }
     var hourLabel: String { String(format: "%02d:00", hour) }
     var rangeLabel: String { String(format: "%02d:00–%02d:00", hour, (hour + 1) % 24) }
+
+    func tokens(for provider: String) -> Int64 {
+        switch provider {
+        case "codex": return codexTokens
+        case "antigravity": return agyTokens
+        case "claude": return claudeTokens
+        case "gemini-cli": return geminiCLITokens
+        default: return 0
+        }
+    }
 }
 
 struct ProjectRow: Identifiable {
@@ -530,6 +588,7 @@ struct ProjectRow: Identifiable {
     let providers: [String]
     let sessionCount: Int
     var codexTokens: Int64 = 0
+    var providerTokens: [String: Int64] = [:]
     let bucket: UsageBucket
 
     var totalTokens: Int64 { bucket.totalTokens }
@@ -537,7 +596,14 @@ struct ProjectRow: Identifiable {
     var cost: Double { bucket.estCostUSD }
     var calls: Int { bucket.calls }
     /// Provider contributing the majority of tokens.
-    var dominantProvider: String { codexTokens * 2 >= totalTokens ? "codex" : "antigravity" }
+    var dominantProvider: String {
+        if let best = providerTokens.max(by: {
+            $0.value == $1.value ? $0.key < $1.key : $0.value < $1.value
+        }), best.value > 0 {
+            return best.key
+        }
+        return codexTokens * 2 >= totalTokens ? "codex" : "antigravity"
+    }
 }
 
 struct ModelRow: Identifiable {
@@ -592,8 +658,12 @@ struct DashboardSnapshot {
     let last30Days: UsageBucket
     let codexBucket: UsageBucket
     let agyBucket: UsageBucket
+    var claudeBucket = UsageBucket()
+    var geminiCLIBucket = UsageBucket()
     let codexSessionCount: Int
     let agySessionCount: Int
+    var claudeSessionCount: Int = 0
+    var geminiCLISessionCount: Int = 0
     let devices: [DeviceSummaryItem]
     let rateLimit: RateLimitSnapshot?
     let quotaEstimate: QuotaTokenEstimate?

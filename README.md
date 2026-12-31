@@ -1,6 +1,13 @@
 # Token 用量监控（macOS）
 
-原生 SwiftUI + Swift Charts macOS 菜单栏与桌面应用，支持统一监控 **OpenAI（Codex 含历史归档）** 与 **Google（Antigravity 桌面端 + CLI）** 的本机及多机共享 Token 消耗、账号额度周期与会话上下文诊断。
+原生 SwiftUI + Swift Charts macOS 菜单栏与桌面应用，支持统一监控 **OpenAI（Codex 含历史归档）**、**Google（Antigravity 桌面端 + CLI、Gemini CLI）** 与 **Anthropic（Claude Code）** 的本机及多机共享 Token 消耗、账号额度周期与会话上下文诊断。
+
+## v1.17.0 · 多数据源统计、全源续读加速与诊断报表
+
+- **扩展数据源与额度隔离**　新增只读采集 **Claude Code**（`~/.claude/projects/**/*.jsonl`，按 `message.id` 流式去重与子代理识别）与 **Gemini CLI**（`~/.gemini/tmp/*/chats/*.json`，还原 `.project_root` 工作区并精确计入 `thoughts` 推理输出）。可在「设置 → 数据 → 数据来源」独立开关；侧边栏与图表在存在对应会话时自动展示。两类独立 CLI 仅计入 Token、缓存与等效成本，不混入 Codex 或 Antigravity 的账号共享额度校准与缩水提醒。
+- **全源增量续读与低功耗后台**　解析缓存升级为 WAL 模式的 `parse-cache-v10.sqlite`（保留旧版缓存），为 Antigravity 与 Claude Code 补齐基于前缀 SHA-256 校验的尾部增量续读。SQLite 会话元数据、额度采样历史与单价表改为按文件变更按需加载；无数据变化时静默跳过后台重聚合与界面重绘。常驻定时器启用系统唤醒合并（Timer Coalescing），本机守护进程在线时自动跳过冗余 CLI 子进程轮询。
+- **额度折算与远端同步脚本对齐**　Codex 快速模式支持日期与预览后缀型号归一化，Business / Team 套餐在 2026-12-31 促销期结束后平滑衔接常规模型快速倍率；内置 `pricing.json` 补齐 `gemini-3.1-pro`、`gpt-6*-sol/terra/luna`、`claude-opus-4`、`claude-sonnet-4` 与 `claude-haiku`。`scripts/sync_agent.py` 新增远端 Codex 主动额度查询、Antigravity CLI 兜底、新数据源同步与一致的键值凭证脱敏。
+- **会话深度诊断与多格式导出**　会话上下文抽屉支持增长曲线交互悬停与点击锁定、自动定位 **上下文激增与高消耗步骤 Top 3**、展示缓存/输出/思维链推理比例条及 Codex 会话速度折算。全局搜索支持按 Git 分支、模型名、会话 ID 与来源标签检索；主窗口工具栏与设置新增 **JSON / CSV（带 UTF-8 BOM）/ Markdown 报表** 导出及剪贴板一键复制摘要。
 
 ## v1.16.0 · GitHub Release 自动更新
 
@@ -184,9 +191,10 @@ Sources/
   QuotaTrend.swift        # 分段采样、速度估算与菜单栏优先级
   QuotaTrendView.swift    # 悬停明细与实测剩余额度曲线
   QuotaDialView.swift     # 服务标识、双弧表盘与额度池切换
-  UsageCollector.swift    # 只读解析 Codex / Antigravity 日志与额度接口
+  UsageCollector.swift    # 只读解析 Codex / Antigravity / Claude Code / Gemini CLI 日志与额度接口
+  UsageExporter.swift     # JSON / CSV (UTF-8 BOM) / Markdown 脱敏报表导出
   CodexQuota.swift        # Codex 账号额度查询、独立缓存与 Pro 周窗口识别
-  SessionCache.swift      # 逐日志 SQLite 缓存与 Codex 续读状态
+  SessionCache.swift      # 逐日志 SQLite WAL 缓存与全源增量续读状态
   UsageStore.swift        # 状态管理、定时刷新、下钻与同步/升级编排
   DashboardView.swift     # 主窗口（侧边栏、概览图表、项目/会话/模型页与诊断抽屉）
   PopoverView.swift       # 状态栏图标与下拉面板

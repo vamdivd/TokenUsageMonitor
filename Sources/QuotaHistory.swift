@@ -257,15 +257,22 @@ enum QuotaHistory {
         // A more complete remote copy can replace a local session in the
         // dashboard. Preserve the precise local counters for progress and
         // suppress alerts while overlapping copies make peer totals ambiguous.
-        func poolFor(_ provider: String, _ event: UsageEvent) -> QuotaPool {
-            provider == "codex" ? .codex : (UsageCollectorEngine.isAgyPartnerModel(event.model) ? .partner : .gemini)
+        func poolFor(_ provider: String, _ event: UsageEvent) -> QuotaPool? {
+            switch provider {
+            case "codex":
+                return .codex
+            case "antigravity":
+                return UsageCollectorEngine.isAgyPartnerModel(event.model) ? .partner : .gemini
+            default:
+                return nil
+            }
         }
         var events: [QuotaPool: Events] = [:]
         let localKeys = Set(local.sessions.filter { $0.isLocalDevice }.map { $0.parsed.provider + ":" + $0.parsed.sessionId })
         for item in merged.sessions {
             let copy = !item.isLocalDevice && localKeys.contains(item.parsed.provider + ":" + item.parsed.sessionId)
             for event in item.parsed.events {
-                let pool = poolFor(item.parsed.provider, event)
+                guard let pool = poolFor(item.parsed.provider, event) else { continue }
                 if item.isLocalDevice {
                     events[pool, default: Events()].local.append(event)
                 } else {
@@ -278,7 +285,8 @@ enum QuotaHistory {
         if events.values.contains(where: { !$0.copies.isEmpty }) {
             for session in local.sessions where session.isLocalDevice {
                 for event in session.parsed.events {
-                    localByPool[poolFor(session.parsed.provider, event), default: []].append(event)
+                    guard let pool = poolFor(session.parsed.provider, event) else { continue }
+                    localByPool[pool, default: []].append(event)
                 }
             }
         }

@@ -25,10 +25,22 @@ struct MenuBarLabel: View {
         }
     }
 
+    private static let gaugeCacheLock = NSLock()
+    private static var lastGaugeKey: [Int] = []
+    private static var lastGaugeImage: NSImage?
+
     /// Draw one column per monitored pool, including quiet pools.
     static func makeGaugeIcon(_ levels: [Double]) -> NSImage {
+        let quantized = levels.map { Int(min(100.0, max(0.0, $0)).rounded()) }
+        gaugeCacheLock.lock()
+        if let hit = lastGaugeImage, quantized == lastGaugeKey {
+            gaugeCacheLock.unlock()
+            return hit
+        }
+        gaugeCacheLock.unlock()
+
         let size = NSSize(width: CGFloat(levels.count) * 5.6 + 0.2, height: 14)
-        let vals = levels.map { min(100.0, max(0.0, $0)) }
+        let vals = quantized.map(Double.init)
         let hasWarning = (vals.max() ?? 0) >= 80.0
 
         let img = NSImage(size: size, flipped: false) { _ in
@@ -61,6 +73,10 @@ struct MenuBarLabel: View {
             return true
         }
         img.isTemplate = !hasWarning
+        gaugeCacheLock.lock()
+        lastGaugeKey = quantized
+        lastGaugeImage = img
+        gaugeCacheLock.unlock()
         return img
     }
 }
@@ -515,17 +531,32 @@ struct PopoverView: View {
             }
 
             if isHourly {
+                let showClaude = snap.todayHourly.contains { $0.claudeTokens > 0 }
+                let showGeminiCLI = snap.todayHourly.contains { $0.geminiCLITokens > 0 }
                 Chart {
                     ForEach(snap.todayHourly) { h in
                         let isHighlighted = (activeHrBin?.hour == h.hour) || (store.popoverPinnedHour == h.hour)
+                        let op = (store.popoverPinnedHour != nil && !isHighlighted) ? 0.5 : 1.0
                         BarMark(x: .value("时", String(h.hour)), y: .value("Token", Double(h.codexTokens)), width: .ratio(0.70))
                             .foregroundStyle(by: .value("来源", "Codex"))
-                            .opacity((store.popoverPinnedHour != nil && !isHighlighted) ? 0.5 : 1.0)
+                            .opacity(op)
                             .cornerRadius(1.5)
                         BarMark(x: .value("时", String(h.hour)), y: .value("Token", Double(h.agyTokens)), width: .ratio(0.70))
                             .foregroundStyle(by: .value("来源", "Antigravity"))
-                            .opacity((store.popoverPinnedHour != nil && !isHighlighted) ? 0.5 : 1.0)
+                            .opacity(op)
                             .cornerRadius(1.5)
+                        if showClaude {
+                            BarMark(x: .value("时", String(h.hour)), y: .value("Token", Double(h.claudeTokens)), width: .ratio(0.70))
+                                .foregroundStyle(by: .value("来源", "Claude Code"))
+                                .opacity(op)
+                                .cornerRadius(1.5)
+                        }
+                        if showGeminiCLI {
+                            BarMark(x: .value("时", String(h.hour)), y: .value("Token", Double(h.geminiCLITokens)), width: .ratio(0.70))
+                                .foregroundStyle(by: .value("来源", "Gemini CLI"))
+                                .opacity(op)
+                                .cornerRadius(1.5)
+                        }
                     }
                 }
                 .chartForegroundStyleScale(domain: Palette.providerDomain, range: Palette.providerRange)
@@ -582,18 +613,33 @@ struct PopoverView: View {
                 }
                 .frame(height: 98)
             } else {
+                let showClaude = days.contains { $0.claudeTokens > 0 }
+                let showGeminiCLI = days.contains { $0.geminiCLITokens > 0 }
                 Chart {
                     ForEach(days) { d in
                         let isSel = (store.popoverPinnedDay.map { Formatters.calendarUTC8.isDate($0, inSameDayAs: d.date) } ?? false)
                             || (activeDayPt.map { Formatters.calendarUTC8.isDate($0.date, inSameDayAs: d.date) } ?? false)
+                        let op = (store.popoverPinnedDay != nil && !isSel) ? 0.5 : 1.0
                         BarMark(x: .value("日期", d.date, unit: .day), y: .value("Token", Double(d.codexTokens)), width: .fixed(24))
                             .foregroundStyle(by: .value("来源", "Codex"))
-                            .opacity((store.popoverPinnedDay != nil && !isSel) ? 0.5 : 1.0)
+                            .opacity(op)
                             .cornerRadius(2)
                         BarMark(x: .value("日期", d.date, unit: .day), y: .value("Token", Double(d.agyTokens)), width: .fixed(24))
                             .foregroundStyle(by: .value("来源", "Antigravity"))
-                            .opacity((store.popoverPinnedDay != nil && !isSel) ? 0.5 : 1.0)
+                            .opacity(op)
                             .cornerRadius(2)
+                        if showClaude {
+                            BarMark(x: .value("日期", d.date, unit: .day), y: .value("Token", Double(d.claudeTokens)), width: .fixed(24))
+                                .foregroundStyle(by: .value("来源", "Claude Code"))
+                                .opacity(op)
+                                .cornerRadius(2)
+                        }
+                        if showGeminiCLI {
+                            BarMark(x: .value("日期", d.date, unit: .day), y: .value("Token", Double(d.geminiCLITokens)), width: .fixed(24))
+                                .foregroundStyle(by: .value("来源", "Gemini CLI"))
+                                .opacity(op)
+                                .cornerRadius(2)
+                        }
                     }
                 }
                 .chartForegroundStyleScale(domain: Palette.providerDomain, range: Palette.providerRange)
@@ -660,24 +706,43 @@ struct PopoverView: View {
     }
 
     private var sources: some View {
-        let cx = snap.codexBucket.totalTokens, ag = snap.agyBucket.totalTokens
-        let total = max(1, cx + ag)
-        return VStack(alignment: .leading, spacing: 10) {
+        let cx = snap.codexBucket.totalTokens
+        let ag = snap.agyBucket.totalTokens
+        let cl = snap.claudeBucket.totalTokens
+        let gm = snap.geminiCLIBucket.totalTokens
+        let total = max(1, cx + ag + cl + gm)
+        var entries: [(name: String, color: Color, tokens: Int64)] = [
+            ("OpenAI · Codex", Palette.codex, cx),
+            ("Google · Antigravity", Palette.agy, ag)
+        ]
+        if cl > 0 || snap.claudeSessionCount > 0 {
+            entries.append(("Anthropic · Claude Code", Palette.claude, cl))
+        }
+        if gm > 0 || snap.geminiCLISessionCount > 0 {
+            entries.append(("Google · Gemini CLI", Palette.geminiCLI, gm))
+        }
+        let nonZeroCount = entries.filter { $0.tokens > 0 }.count
+        return VStack(alignment: .leading, spacing: entries.count > 2 ? 8 : 10) {
             sectionLabel("用量占比")
             GeometryReader { geo in
+                let gaps = CGFloat(max(0, nonZeroCount - 1)) * 2.0
+                let usable = max(1, geo.size.width - gaps)
                 HStack(spacing: 2) {
-                    if cx > 0 {
-                        Capsule().fill(Palette.codex)
-                            .frame(width: max(1, (geo.size.width - (ag > 0 ? 2 : 0)) * CGFloat(cx) / CGFloat(total)))
+                    if nonZeroCount == 0 {
+                        Capsule().fill(Color.primary.opacity(0.08))
+                    } else {
+                        ForEach(entries.filter { $0.tokens > 0 }, id: \.name) { item in
+                            Capsule().fill(item.color)
+                                .frame(width: max(2, usable * CGFloat(item.tokens) / CGFloat(total)))
+                        }
                     }
-                    if ag > 0 { Capsule().fill(Palette.agy) }
-                    if cx == 0 && ag == 0 { Capsule().fill(Color.primary.opacity(0.08)) }
                 }
-                .animation(reduceMotion ? nil : MonitorMotion.measure, value: Double(cx) / Double(total))
+                .animation(reduceMotion ? nil : MonitorMotion.measure, value: entries.map(\.tokens))
             }
             .frame(height: 6)
-            sourceRow("OpenAI · Codex", Palette.codex, cx, Double(cx) / Double(total))
-            sourceRow("Google · Antigravity", Palette.agy, ag, Double(ag) / Double(total))
+            ForEach(entries, id: \.name) { item in
+                sourceRow(item.name, item.color, item.tokens, Double(item.tokens) / Double(total))
+            }
         }
     }
 

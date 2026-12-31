@@ -2,6 +2,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -151,3 +152,86 @@ class SyncTests(unittest.TestCase):
             gid, peers = agent.sync_to_gist("fake", "abc", {"deviceId": "dev"})
             self.assertEqual((gid, peers), ("abc", [{"deviceId": "peer"}]))
             self.assertIsNone(urlopen.call_args[0][0].get_header("Authorization"))
+
+    def test_claude_code_and_gemini_cli_collection_and_redaction(self):
+        claude_file = self.home / ".claude/projects/demo/c1.jsonl"
+        claude_file.parent.mkdir(parents=True)
+        c_rows = [
+            {"type": "user", "sessionId": "cs1", "cwd": "/Users/alice/Work/demo", "gitBranch": "feat/x",
+             "timestamp": "2026-12-30T10:00:00Z", "message": {"content": "Fix key api_key=sk_secret_1234567890abcdef"}},
+            {"type": "assistant", "sessionId": "cs1", "timestamp": "2026-12-30T10:00:05Z",
+             "message": {"id": "m1", "model": "claude-sonnet-4",
+                         "usage": {"input_tokens": 40, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 60, "output_tokens": 5}}},
+            {"type": "assistant", "sessionId": "cs1", "timestamp": "2026-12-30T10:00:09Z",
+             "message": {"id": "m1", "model": "claude-sonnet-4",
+                         "usage": {"input_tokens": 40, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 60, "output_tokens": 100}}},
+        ]
+        claude_file.write_text("".join(json.dumps(r) + "\n" for r in c_rows))
+
+        gem_dir = self.home / ".gemini/tmp/myproj"
+        (gem_dir / "chats").mkdir(parents=True)
+        (gem_dir / ".project_root").write_text("/home/alice/repos/myproj\n")
+        gem_chat = {
+            "sessionId": "gs1",
+            "lastUpdated": "2026-12-30T11:00:00Z",
+            "messages": [
+                {"type": "user", "content": "Hello Gemini CLI"},
+                {"type": "gemini", "timestamp": "2026-12-30T11:00:10Z", "model": "gemini-3.1-pro-preview",
+                 "tokens": {"input": 8282, "output": 338, "cached": 6788, "thoughts": 2011, "tool": 0, "total": 10631}},
+            ],
+        }
+        (gem_dir / "chats/session-1.json").write_text(json.dumps(gem_chat))
+
+        snap = agent.collect_device_snapshot("dev", "test", query_daemon=False)
+        by_prov = {s["provider"]: s for s in snap["sessions"]}
+        self.assertIn("claude", by_prov)
+        self.assertIn("gemini-cli", by_prov)
+
+        cs = by_prov["claude"]
+        self.assertNotIn("sk_secret", cs["title"])
+        self.assertEqual(cs["projectPath"], "~/Work/demo")
+        self.assertEqual(cs["gitBranch"], "feat/x")
+        cb = cs["hourlyBuckets"][0]
+        self.assertEqual((cb["calls"], cb["uncachedInput"], cb["cacheRead"], cb["cacheWrite"], cb["output"]),
+                         (1, 40, 300, 60, 100))
+
+        gs = by_prov["gemini-cli"]
+        self.assertEqual(gs["project"], "myproj")
+        self.assertEqual(gs["projectPath"], "~/repos/myproj")
+        gb = gs["hourlyBuckets"][0]
+        self.assertEqual((gb["uncachedInput"], gb["cacheRead"], gb["output"], gb["reasoning"]),
+                         (1494, 6788, 2349, 2011))
+
+        filtered = agent.collect_device_snapshot("dev", "test", query_daemon=False, include_extra_sources=False)
+        self.assertEqual(filtered["sessions"], [])
+
+    def test_codex_rpc_quota_decode_and_pro_weekly_normalization(self):
+        now_ep = time.time()
+        pro_rpc = {
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "planType": "pro_200",
+                    "primary": {"windowDurationMins": 300, "usedPercent": 12, "resetsAt": now_ep + 3600},
+                    "secondary": {"windowDurationMins": 10080, "usedPercent": 44, "resetsAt": now_ep + 86400},
+                }
+            }
+        }
+        decoded = agent.decode_codex_rpc_quota(pro_rpc, now_ep=now_ep)
+        self.assertEqual(decoded["windowMinutes"], 10080)
+        self.assertEqual(decoded["usedPercent"], 44.0)
+        self.assertNotIn("secondaryWindowMinutes", decoded)
+
+        mock_cli = self.home / "mock-codex"
+        mock_cli.write_text(
+            "#!/bin/sh\n"
+            "read -r l1\n"
+            "echo '{\"id\":1,\"result\":{}}'\n"
+            "read -r l2\n"
+            "read -r l3\n"
+            f"echo '{{\"id\":2,\"result\":{json.dumps(pro_rpc)}}}'\n"
+        )
+        mock_cli.chmod(0o700)
+        live = agent.query_local_codex_quota(str(mock_cli), timeout=3.0)
+        self.assertIsNotNone(live)
+        self.assertEqual(live["usedPercent"], 44.0)
+

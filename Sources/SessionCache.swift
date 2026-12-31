@@ -24,17 +24,32 @@ struct CodexCheckpoint: Codable {
     let speedContext: CodexSpeedContext
 }
 
+struct AgyCheckpoint: Codable {
+    let prefixDigest: Data
+    let fallbackSeq: Int
+    let stepKeys: [Int]
+}
+
+struct ClaudeCheckpoint: Codable {
+    let prefixDigest: Data
+    let fallbackSeq: Int
+    let messageKeys: [String]
+}
+
 struct FileCacheRecord: Codable {
     let mtimeInterval: TimeInterval
     let fileSize: UInt64
     let fileNumber: UInt64?
     let parsed: ParsedSessionFile
     let checkpoint: CodexCheckpoint?
+    var agyCheckpoint: AgyCheckpoint? = nil
+    var claudeCheckpoint: ClaudeCheckpoint? = nil
 }
 
 /// One cache row per log. The application worker serializes writes and no user log
 /// or provider database is ever opened for writing.
 final class SessionCache {
+    static let filename = "parse-cache-v10.sqlite"
     private var db: OpaquePointer?
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -45,9 +60,11 @@ final class SessionCache {
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } catch { return nil }
-        let path = dir.appendingPathComponent("parse-cache-v9.sqlite").path
+        let path = dir.appendingPathComponent(Self.filename).path
         guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else { return nil }
         sqlite3_busy_timeout(db, 750)
+        _ = execute("PRAGMA journal_mode = WAL;")
+        _ = execute("PRAGMA synchronous = NORMAL;")
         guard execute("CREATE TABLE IF NOT EXISTS sessions (path TEXT PRIMARY KEY, record BLOB NOT NULL)") else { return nil }
     }
 

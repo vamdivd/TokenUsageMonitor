@@ -19,8 +19,11 @@ import json
 import os
 import platform
 import re
+import select
+import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -36,7 +39,10 @@ TOKEN_NEW_URL = "https://github.com/settings/tokens/new?description=TokenUsageMo
 SCHEMA_VERSION = 1
 UUID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
 SECRET_RE = re.compile(
-    r"(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})"
+    r"(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*"
+    r"|(?:token|secret|password|apikey|api_key)\s*[:=]\s*[A-Za-z0-9._-]{12,})",
+    re.I,
 )
 
 
@@ -57,10 +63,27 @@ def parse_ts_epoch(val: Any, fallback: float) -> float:
     return fallback
 
 
-def redact_title(title: str) -> str:
-    s = SECRET_RE.sub("***", (title or "").strip().replace("\n", " "))
-    s = re.sub(r"\?[^\s#]+", "", s)
+def clean_and_redact_title(title: str) -> str:
+    t = (title or "").strip()
+    if "%" in t:
+        try:
+            t = urllib.parse.unquote(t)
+        except Exception:
+            pass
+    if t.startswith("file://"):
+        t = t[7:]
+    home = os.path.expanduser("~").rstrip("/\\")
+    if home and t.startswith(home):
+        t = "~" + t[len(home):]
+    t = t.replace("\n", " ").replace("\\#", "#").replace("\\*", "*").replace("\\[", "[").replace("\\_", "_")
+    t = t.lstrip("# ").strip()
+    s = SECRET_RE.sub("***", t)
+    s = re.sub(r"\?[^\s#]+", "", s).strip()
     return s[:64]
+
+
+def redact_title(title: str) -> str:
+    return clean_and_redact_title(title)
 
 
 def normalize_project(raw_path: str) -> Tuple[str, str]:
@@ -82,8 +105,14 @@ def normalize_project(raw_path: str) -> Tuple[str, str]:
         return ("Gemini 代码评审", "/tmp/gr-*")
     if re.search(r"/Documents/Codex/\d{4}-\d{2}-\d{2}(/|$)", p):
         return ("Codex 临时对话", "~/Documents/Codex/<日期>/*")
+    if "/.gemini/antigravity/brain/" in p and p.endswith("/scratch"):
+        return ("未关联项目", "")
+    if p.endswith("/.gemini/antigravity/scratch"):
+        return ("Antigravity Scratch", "~/.gemini/antigravity/scratch")
 
     home = os.path.expanduser("~").rstrip("/\\")
+    if home and p == home:
+        return ("主目录", "~")
     disp = "~" + p[len(home):] if home and p.startswith(home) else p
     disp = re.sub(r"^/(Users|home)/[^/]+", "~", disp)
     parts = [x for x in re.split(r"[/\\]", p) if x]
@@ -227,7 +256,257 @@ def query_local_agy_quotas() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[st
                     return (gem, p3p)
         except Exception:
             continue
+
+    # Fallback to local `agy usage --json` CLI if no local daemon is running
+    agy_bin = None
+    for cand in (
+        os.path.expanduser("~/.local/bin/agy"),
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        shutil.which("agy") or "",
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            agy_bin = cand
+            break
+    if agy_bin:
+        try:
+            completed = subprocess.run(
+                [agy_bin, "usage", "--json"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=6.0,
+                check=False,
+            )
+            if completed.returncode == 0 and completed.stdout:
+                root = json.loads(completed.stdout.decode("utf-8", errors="ignore")) or {}
+                groups = (((root.get("command") or {}).get("data") or {}).get("groups")) or []
+                if groups:
+                    return _parse_agy_groups(groups, "Pro", time.time())
+        except Exception:
+            pass
     return (None, None)
+
+
+def is_codex_pro(plan_type: str) -> bool:
+    clean = "".join(c for c in (plan_type or "").lower() if c.isalnum())
+    return clean in {"pro", "prolite", "pro100", "pro200", "pro500"}
+
+
+def normalize_codex_quota(rl: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not rl or not is_codex_pro(str(rl.get("planType") or "")):
+        return rl
+    if rl.get("windowMinutes") == 10080:
+        return {
+            "observedAtEpoch": rl.get("primaryObservedAtEpoch") or rl["observedAtEpoch"],
+            "planType": rl["planType"],
+            "usedPercent": rl["usedPercent"],
+            "windowMinutes": 10080,
+            "resetsAtEpoch": rl.get("resetsAtEpoch"),
+        }
+    if rl.get("secondaryWindowMinutes") == 10080 and rl.get("secondaryUsedPercent") is not None:
+        return {
+            "observedAtEpoch": rl.get("secondaryObservedAtEpoch") or rl["observedAtEpoch"],
+            "planType": rl["planType"],
+            "usedPercent": float(rl["secondaryUsedPercent"]),
+            "windowMinutes": 10080,
+            "resetsAtEpoch": rl.get("secondaryResetsAtEpoch"),
+        }
+    return None
+
+
+def decode_codex_rpc_quota(result: Dict[str, Any], now_ep: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    now_val = time.time() if now_ep is None else now_ep
+    by_id = result.get("rateLimitsByLimitId")
+    bucket = (by_id.get("codex") if isinstance(by_id, dict) else None) or result.get("rateLimits")
+    if not isinstance(bucket, dict):
+        return None
+    limit_id = str(bucket.get("limitId") or "").lower()
+    if limit_id not in {"", "codex"}:
+        return None
+    windows: List[Tuple[float, int, Optional[float]]] = []
+    seen_mins = set()
+    for w in (bucket.get("primary"), bucket.get("secondary")):
+        if not isinstance(w, dict):
+            continue
+        mins = w.get("windowDurationMins")
+        pct = w.get("usedPercent")
+        if mins not in (300, 10080) or mins in seen_mins:
+            continue
+        if not isinstance(pct, (int, float)) or not (0.0 <= float(pct) <= 100.0):
+            continue
+        rst_raw = w.get("resetsAt")
+        rst = float(rst_raw) if isinstance(rst_raw, (int, float)) and rst_raw > 0 else None
+        dur_sec = mins * 60.0
+        if rst is not None and (rst <= now_val or (rst - now_val) > dur_sec + 60.0):
+            continue
+        seen_mins.add(mins)
+        windows.append((float(pct), int(mins), rst))
+    if not windows:
+        return None
+    first = windows[0]
+    raw: Dict[str, Any] = {
+        "observedAtEpoch": now_val,
+        "planType": str(bucket.get("planType") or "unknown"),
+        "usedPercent": first[0],
+        "windowMinutes": first[1],
+        "resetsAtEpoch": first[2],
+    }
+    if len(windows) > 1:
+        sec = windows[1]
+        raw.update({
+            "secondaryUsedPercent": sec[0],
+            "secondaryWindowMinutes": sec[1],
+            "secondaryResetsAtEpoch": sec[2],
+        })
+    return normalize_codex_quota(raw)
+
+
+def merge_codex_quotas(
+    log_rl: Optional[Dict[str, Any]],
+    poll_rl: Optional[Dict[str, Any]],
+    now_ep: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    now_val = time.time() if now_ep is None else now_ep
+    if not poll_rl:
+        return normalize_codex_quota(log_rl) if log_rl and is_codex_pro(str(log_rl.get("planType") or "")) else log_rl
+    if not log_rl:
+        return normalize_codex_quota(poll_rl)
+    new_rl, old_rl = (log_rl, poll_rl) if log_rl["observedAtEpoch"] > poll_rl["observedAtEpoch"] else (poll_rl, log_rl)
+    new_plan = str(new_rl.get("planType") or "")
+    old_plan = str(old_rl.get("planType") or "")
+    plan = old_plan if new_plan.lower() in {"", "unknown"} else new_plan
+    merged = dict(new_rl, planType=plan)
+    if (
+        plan.lower() == old_plan.lower()
+        and merged.get("windowMinutes") in (300, 10080)
+        and merged.get("secondaryWindowMinutes") is None
+    ):
+        wanted = 300 if merged["windowMinutes"] == 10080 else 10080
+        cand: Optional[Tuple[float, int, Optional[float], float]] = None
+        if old_rl.get("windowMinutes") == wanted:
+            cand = (
+                float(old_rl["usedPercent"]),
+                wanted,
+                old_rl.get("resetsAtEpoch"),
+                float(old_rl.get("primaryObservedAtEpoch") or old_rl["observedAtEpoch"]),
+            )
+        elif old_rl.get("secondaryWindowMinutes") == wanted and old_rl.get("secondaryUsedPercent") is not None:
+            cand = (
+                float(old_rl["secondaryUsedPercent"]),
+                wanted,
+                old_rl.get("secondaryResetsAtEpoch"),
+                float(old_rl.get("secondaryObservedAtEpoch") or old_rl["observedAtEpoch"]),
+            )
+        if cand and cand[2] and cand[2] > now_val:
+            merged.update({
+                "secondaryUsedPercent": cand[0],
+                "secondaryWindowMinutes": cand[1],
+                "secondaryResetsAtEpoch": cand[2],
+                "secondaryObservedAtEpoch": cand[3],
+            })
+    return normalize_codex_quota(merged)
+
+
+def find_codex_executable() -> Optional[str]:
+    home = os.path.expanduser("~")
+    candidates = [
+        shutil.which("codex") or "",
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+        "/usr/bin/codex",
+        os.path.join(home, ".local/bin/codex"),
+        os.path.join(home, ".npm-global/bin/codex"),
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        "/Applications/Codex.app/Contents/Resources/codex",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def query_local_codex_quota(executable: Optional[str] = None, timeout: float = 8.0) -> Optional[Dict[str, Any]]:
+    exe = executable or find_codex_executable()
+    if not exe:
+        return None
+    deadline = time.monotonic() + timeout
+    proc: Optional[subprocess.Popen] = None
+    try:
+        env = dict(os.environ)
+        env["PATH"] = ":".join([os.path.dirname(exe), "/opt/homebrew/bin", "/usr/local/bin", env.get("PATH", "/usr/bin:/bin")])
+        proc = subprocess.Popen(
+            [exe, "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        fd = proc.stdout.fileno()
+        buf = bytearray()
+
+        def send(msg: Dict[str, Any]) -> None:
+            raw = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+            proc.stdin.write(raw)  # type: ignore[union-attr]
+            proc.stdin.flush()  # type: ignore[union-attr]
+
+        def recv(req_id: int) -> Optional[Dict[str, Any]]:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                nl = buf.find(b"\n")
+                if nl >= 0:
+                    line = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    try:
+                        obj = json.loads(line.decode("utf-8", errors="ignore"))
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict) and obj.get("method") is None and obj.get("id") == req_id:
+                        res = obj.get("result")
+                        return res if isinstance(res, dict) else None
+                    continue
+                ready, _, _ = select.select([fd], [], [], rem)
+                if not ready:
+                    return None
+                chunk = os.read(fd, 8192)
+                if not chunk or len(buf) + len(chunk) > 1_048_576:
+                    return None
+                buf.extend(chunk)
+
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {
+            "name": "token_usage_monitor_sync", "title": "Token Usage Monitor Sync", "version": "1.17.0"}}})
+        if recv(1) is None:
+            return None
+        send({"method": "initialized"})
+        send({"id": 2, "method": "account/rateLimits/read", "params": {"excludeResetCreditDetails": True}})
+        result = recv(2)
+        return decode_codex_rpc_quota(result) if result else None
+    except Exception:
+        return None
+    finally:
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
 
 def _extract_codex_prompt(raw: str) -> str:
@@ -243,6 +522,10 @@ def _extract_codex_prompt(raw: str) -> str:
         "<subagent_notification",
         "<system",
         "<collaboration_mode",
+        "<command-message",
+        "<local-command",
+        "<command-name",
+        "<caveat",
     ):
         if t.startswith(pref):
             return ""
@@ -253,7 +536,14 @@ def _extract_codex_prompt(raw: str) -> str:
     return ""
 
 
-def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: bool = True) -> Dict[str, Any]:
+def collect_device_snapshot(
+    device_id: str,
+    device_name: str,
+    *,
+    query_daemon: bool = True,
+    poll_codex: bool = True,
+    include_extra_sources: bool = True,
+) -> Dict[str, Any]:
     codex_home = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
     ducx_home = os.path.expanduser("~/.ducxMax")
 
@@ -525,15 +815,242 @@ def collect_device_snapshot(device_id: str, device_name: str, *, query_daemon: b
                 "hourlyBuckets": _rollup_hourly(list(steps.values())),
             }, len(steps), mtime)
 
+    # 4. Scan Claude Code JSONLs (~/.claude/projects/**/*.jsonl) & Gemini CLI chats (~/.gemini/tmp/*/chats/*.json)
+    if include_extra_sources:
+        claude_home = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude"))
+        for fp in sorted(glob.glob(os.path.join(claude_home, "projects", "**", "*.jsonl"), recursive=True)):
+            try:
+                mtime = os.path.getmtime(fp)
+            except OSError:
+                continue
+            base_name = os.path.basename(fp)
+            m = UUID_RE.search(base_name)
+            sid = m.group(1) if m else os.path.splitext(base_name)[0]
+            cwd, branch, cur_mod = "", "", "claude-sonnet-4"
+            snippet = ""
+            is_sidechain = "/subagents/" in fp.replace("\\", "/")
+            msg_map: Dict[str, Tuple[float, str, int, int, int, int, int]] = {}
+            msg_order: List[str] = []
+            seq = 0
+            last_ep = mtime
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "usage" not in line and (snippet or ("user" not in line and "summary" not in line)):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("sessionId") and "/subagents/" not in fp.replace("\\", "/"):
+                        sid = str(obj["sessionId"])
+                    cwd = cwd or str(obj.get("cwd") or "")
+                    branch = branch or str(obj.get("gitBranch") or "")
+                    if obj.get("isSidechain") is True:
+                        is_sidechain = True
+                    otype = str(obj.get("type") or "")
+                    if otype == "summary" and obj.get("summary"):
+                        cand = _extract_codex_prompt(str(obj["summary"]))
+                        if cand:
+                            snippet = cand
+                    elif not snippet and otype == "user":
+                        msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                        cont = msg_obj.get("content", obj.get("content"))
+                        if isinstance(cont, str):
+                            snippet = _extract_codex_prompt(cont)
+                        elif isinstance(cont, list):
+                            for it in cont:
+                                if isinstance(it, dict) and str(it.get("type", "text")) == "text":
+                                    cand = _extract_codex_prompt(str(it.get("text") or ""))
+                                    if cand:
+                                        snippet = cand
+                                        break
+                    msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                    u = msg.get("usage") if isinstance(msg.get("usage"), dict) else (
+                        obj.get("usage") if isinstance(obj.get("usage"), dict) else None
+                    )
+                    if not u:
+                        continue
+                    unc = max(0, int(u.get("input_tokens") or 0))
+                    cr = max(0, int(u.get("cache_read_input_tokens") or 0))
+                    cw = max(0, int(u.get("cache_creation_input_tokens") or 0))
+                    if cw == 0 and isinstance(u.get("cache_creation"), dict):
+                        cc = u["cache_creation"]
+                        cw = max(0, int(cc.get("ephemeral_5m_input_tokens") or 0) + int(cc.get("ephemeral_1h_input_tokens") or 0))
+                    out = max(0, int(u.get("output_tokens") or 0))
+                    if unc + cr + cw + out <= 0:
+                        continue
+                    rmod = str(msg.get("model") or obj.get("model") or "")
+                    if rmod == "<synthetic>":
+                        continue
+                    if rmod:
+                        cur_mod = rmod
+                    ep = parse_ts_epoch(obj.get("timestamp") or obj.get("createdAt"), mtime)
+                    if ep > last_ep:
+                        last_ep = ep
+                    mid = str(msg.get("id") or "")
+                    if mid:
+                        key = mid
+                    elif obj.get("uuid"):
+                        key = f"u:{obj['uuid']}"
+                    else:
+                        seq += 1
+                        key = f"seq:{seq}"
+                    if key in msg_map:
+                        old = msg_map[key]
+                        msg_map[key] = (
+                            max(old[0], ep),
+                            cur_mod,
+                            max(old[2], unc),
+                            max(old[3], cr),
+                            max(old[4], cw),
+                            max(old[5], out),
+                            0,
+                        )
+                    else:
+                        msg_order.append(key)
+                        msg_map[key] = (ep, cur_mod, unc, cr, cw, out, 0)
+            if msg_order:
+                evs_c = [msg_map[k] for k in msg_order]
+                peak_ctx = max(x[2] + x[3] + x[4] + x[5] for x in evs_c)
+                proj, ppath = normalize_project(cwd)
+                title = redact_title(snippet or f"Claude Code · {proj}")
+                ctx_win = 1_000_000 if "1m" in cur_mod.lower() else 200_000
+                keep_session({
+                    "provider": "claude",
+                    "sourceTag": "claude-subagent" if is_sidechain else "claude-code",
+                    "sessionId": sid,
+                    "title": title,
+                    "project": proj,
+                    "projectPath": ppath,
+                    "gitBranch": branch,
+                    "isSubagent": is_sidechain,
+                    "peakContextTokens": peak_ctx,
+                    "contextWindow": ctx_win,
+                    "updatedAtEpoch": last_ep,
+                    "hourlyBuckets": _rollup_hourly(evs_c),
+                }, len(evs_c), mtime)
+
+        gemini_home = os.path.expanduser(os.environ.get("GEMINI_CLI_HOME", "~/.gemini"))
+        inv_projects: Dict[str, str] = {}
+        proj_json = os.path.join(gemini_home, "projects.json")
+        if os.path.isfile(proj_json):
+            try:
+                with open(proj_json, "r", encoding="utf-8") as f:
+                    pmap = (json.load(f) or {}).get("projects") or {}
+                if isinstance(pmap, dict):
+                    inv_projects = {str(v): str(k) for k, v in pmap.items() if k and v}
+            except Exception:
+                pass
+        for chats_dir in sorted(glob.glob(os.path.join(gemini_home, "tmp", "*", "chats"))):
+            slug_dir = os.path.dirname(chats_dir)
+            slug = os.path.basename(slug_dir)
+            if slug.startswith("."):
+                continue
+            proj_root = ""
+            pr_file = os.path.join(slug_dir, ".project_root")
+            if os.path.isfile(pr_file):
+                try:
+                    with open(pr_file, "r", encoding="utf-8", errors="ignore") as f:
+                        proj_root = f.read().strip()
+                except Exception:
+                    pass
+            if not proj_root:
+                proj_root = inv_projects.get(slug, "")
+            for fp in sorted(glob.glob(os.path.join(chats_dir, "*.json"))):
+                try:
+                    mtime = os.path.getmtime(fp)
+                    with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                        root = json.load(f)
+                except Exception:
+                    continue
+                if not isinstance(root, dict):
+                    continue
+                sid = str(root.get("sessionId") or os.path.splitext(os.path.basename(fp))[0])
+                is_sub = str(root.get("kind") or "").lower() == "subagent"
+                fb_ep = parse_ts_epoch(root.get("lastUpdated") or root.get("startTime"), mtime)
+                snippet, cur_mod = "", "gemini-2.5-pro"
+                evs_g = []
+                last_ep = fb_ep
+                for msg in root.get("messages") or []:
+                    if not isinstance(msg, dict):
+                        continue
+                    mtype = str(msg.get("type") or "").lower()
+                    if not snippet and mtype == "user":
+                        cont = msg.get("content")
+                        if isinstance(cont, str):
+                            snippet = _extract_codex_prompt(cont)
+                        elif isinstance(cont, list):
+                            for part in cont:
+                                if isinstance(part, dict) and part.get("text"):
+                                    cand = _extract_codex_prompt(str(part["text"]))
+                                    if cand:
+                                        snippet = cand
+                                        break
+                    tok = msg.get("tokens")
+                    if not isinstance(tok, dict):
+                        continue
+                    rin = max(0, int(tok.get("input") or 0))
+                    cached = max(0, int(tok.get("cached") or 0))
+                    tool_t = max(0, int(tok.get("tool") or 0))
+                    cand_out = max(0, int(tok.get("output") or 0))
+                    thoughts = max(0, int(tok.get("thoughts") or 0))
+                    ptot = rin + tool_t
+                    cr = min(ptot, cached)
+                    unc = max(0, ptot - cr)
+                    billed_out = cand_out + thoughts
+                    if unc + cr + billed_out <= 0:
+                        continue
+                    ep = parse_ts_epoch(msg.get("timestamp"), fb_ep)
+                    if ep > last_ep:
+                        last_ep = ep
+                    if msg.get("model"):
+                        cur_mod = str(msg["model"])
+                    evs_g.append((ep, cur_mod, unc, cr, 0, billed_out, thoughts))
+                if evs_g:
+                    peak_ctx = max(x[2] + x[3] + x[5] for x in evs_g)
+                    proj, ppath = normalize_project(proj_root)
+                    title = redact_title(snippet or f"Gemini CLI · {proj}")
+                    keep_session({
+                        "provider": "gemini-cli",
+                        "sourceTag": "gemini-cli-subagent" if is_sub else "gemini-cli",
+                        "sessionId": sid,
+                        "title": title,
+                        "project": proj,
+                        "projectPath": ppath,
+                        "gitBranch": "",
+                        "isSubagent": is_sub,
+                        "peakContextTokens": peak_ctx,
+                        "contextWindow": 1_048_576,
+                        "updatedAtEpoch": last_ep,
+                        "hourlyBuckets": _rollup_hourly(evs_g),
+                    }, len(evs_g), mtime)
+
     sys_name = platform.system()
     plat = "macOS" if sys_name == "Darwin" else (sys_name or "Linux")
+    now_ep = time.time()
+    if query_daemon and poll_codex:
+        needs_codex_poll = (
+            latest_rl is None
+            or (now_ep - float(latest_rl.get("observedAtEpoch") or 0)) >= 300
+            or (latest_rl.get("resetsAtEpoch") is not None and float(latest_rl["resetsAtEpoch"]) <= now_ep)
+        )
+        if needs_codex_poll:
+            polled = query_local_codex_quota()
+            latest_rl = merge_codex_quotas(latest_rl, polled, now_ep)
+        else:
+            latest_rl = normalize_codex_quota(latest_rl)
+    elif latest_rl is not None:
+        latest_rl = normalize_codex_quota(latest_rl)
+
     agy_gem_rl, agy_3p_rl = query_local_agy_quotas() if query_daemon else (None, None)
     return {
         "schemaVersion": SCHEMA_VERSION,
         "deviceId": device_id,
         "deviceName": device_name,
         "platform": plat,
-        "exportedAtEpoch": time.time(),
+        "exportedAtEpoch": now_ep,
         "rateLimit": latest_rl,
         "agyRateLimit": agy_gem_rl,
         "agyPartnerRateLimit": agy_3p_rl,
@@ -712,10 +1229,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--device-name", default="", help="本机显示名称（如 Linux-wr / Office-Mac）")
     p.add_argument("--device-id", default="", help="可选固定设备短 ID")
     p.add_argument("--dry-run", action="store_true", help="仅在本地生成并打印快照摘要，不发起网络请求")
+    p.add_argument("--no-codex-poll", action="store_true", help="跳过通过本机 Codex CLI 主动读取账号额度")
+    p.add_argument("--no-extra-sources", action="store_true", help="跳过采集 Claude Code 与 Gemini CLI 会话")
     args = p.parse_args(argv)
 
     dev_id, dev_name = default_device_identity(args.device_id, args.device_name, persist=not args.dry_run)
-    snap = collect_device_snapshot(dev_id, dev_name, query_daemon=not args.dry_run)
+    snap = collect_device_snapshot(
+        dev_id,
+        dev_name,
+        query_daemon=not args.dry_run,
+        poll_codex=not args.no_codex_poll,
+        include_extra_sources=not args.no_extra_sources,
+    )
     raw_bytes = len(json.dumps(snap, ensure_ascii=False).encode("utf-8"))
     print(f"[本机快照] 设备={dev_name} ({dev_id}) | 会话={len(snap['sessions'])} 个 | 快照体积={raw_bytes / 1024:.1f} KB")
 

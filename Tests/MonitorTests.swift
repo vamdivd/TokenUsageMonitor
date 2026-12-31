@@ -282,7 +282,7 @@ import SQLite3
     static func checkCacheRecovery() throws {
         let fm = FileManager.default
         let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let url = dir.appendingPathComponent("TokenUsageMonitor/parse-cache-v9.sqlite")
+        let url = dir.appendingPathComponent("TokenUsageMonitor/\(SessionCache.filename)")
         guard url.path.contains("TokenUsageTests.") else { fatalError("unexpected test cache path") }
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
@@ -477,6 +477,145 @@ import SQLite3
         }
     }
 
+    static func checkExtraSourcesAndDiagnostics() throws {
+        let fm = FileManager.default
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        precondition(home.path.contains("TokenUsageTests."))
+
+        // 1. Antigravity incremental resume with step_index update + unchanged dataRevision reuse
+        let agyLog = home.appendingPathComponent(".gemini/antigravity/brain/agy-inc/.system_generated/logs/transcript.jsonl")
+        try fm.createDirectory(at: agyLog.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: home.appendingPathComponent(".gemini/antigravity/brain/agy-inc"))
+            try? fm.removeItem(at: home.appendingPathComponent(".claude"))
+            try? fm.removeItem(at: home.appendingPathComponent(".gemini/tmp"))
+        }
+        let isoNow = ISO8601DateFormatter().string(from: now.addingTimeInterval(-120))
+        let isoNext = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+        let agyInitial = """
+        {"type":"USER_INPUT","timestamp":"\(isoNow)","content":"<USER_REQUEST>Optimize monitor</USER_REQUEST>"}
+        {"step_index":1,"timestamp":"\(isoNow)","model":"gemini-4-carbon","input_tokens":100,"cache_read_tokens":400,"output_tokens":50,"thinking_tokens":20}
+        """ + "\n"
+        try Data(agyInitial.utf8).write(to: agyLog, options: .atomic)
+
+        let engine = UsageCollectorEngine()
+        let firstScan = engine.scan()
+        let rev1 = firstScan.dataRevision
+        let idleRescan = engine.scan()
+        expect(idleRescan.dataRevision == rev1 && idleRescan.statistics.resumed == 0 && idleRescan.statistics.parsed == 0,
+               "idle rescan reuses cached session state and keeps dataRevision")
+
+        let agyAppend = """
+        {"step_index":1,"timestamp":"\(isoNext)","model":"gemini-4-carbon","input_tokens":120,"cache_read_tokens":400,"output_tokens":60,"thinking_tokens":25}
+        {"step_index":2,"timestamp":"\(isoNext)","model":"gemini-4-carbon","input_tokens":300,"cache_read_tokens":900,"output_tokens":80,"thinking_tokens":30}
+        """ + "\n"
+        let agyHandle = try FileHandle(forWritingTo: agyLog)
+        try agyHandle.seekToEnd()
+        try agyHandle.write(contentsOf: Data(agyAppend.utf8))
+        try agyHandle.close()
+
+        let resumedAgy = engine.scan()
+        let agyParsed = resumedAgy.sessions.first { $0.parsed.sessionId == "agy-inc" }?.parsed
+        expect(resumedAgy.statistics.resumed == 1 && resumedAgy.dataRevision > rev1 &&
+               agyParsed?.events.map(\.totalTokens) == [580, 1280],
+               "Antigravity transcript resumes incrementally and updates existing step_index")
+        let fullAgy = engine.scan(forceReloadAll: true).sessions.first { $0.parsed.sessionId == "agy-inc" }?.parsed
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        expect(try enc.encode(agyParsed) == enc.encode(fullAgy), "resumed Antigravity session matches full parse")
+
+        // 2. Claude Code JSONL streaming message.id deduplication & incremental resume
+        let claudeLog = home.appendingPathComponent(".claude/projects/demo-app/c1.jsonl")
+        try fm.createDirectory(at: claudeLog.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let claudePart1 = """
+        {"type":"user","sessionId":"claude-s1","cwd":"/Users/tester/Work/demo-app","gitBranch":"feat/claude-support","timestamp":"\(isoNow)","message":{"role":"user","content":"Audit token parser api_key=sk_secret_1234567890abcdef"}}
+        {"type":"assistant","sessionId":"claude-s1","timestamp":"\(isoNow)","message":{"id":"msg_01","model":"claude-sonnet-4-20260514","usage":{"input_tokens":50,"cache_read_input_tokens":400,"cache_creation_input_tokens":100,"output_tokens":4}}}
+        {"type":"assistant","sessionId":"claude-s1","timestamp":"\(isoNow)","message":{"id":"msg_01","model":"claude-sonnet-4-20260514","usage":{"input_tokens":50,"cache_read_input_tokens":400,"cache_creation_input_tokens":100,"output_tokens":120}}}
+        """ + "\n"
+        try Data(claudePart1.utf8).write(to: claudeLog, options: .atomic)
+        let claudeScan1 = engine.scan()
+        let claudeSess1 = claudeScan1.sessions.first { $0.parsed.provider == "claude" && $0.parsed.sessionId == "claude-s1" }
+        expect(claudeSess1?.parsed.events.count == 1 && claudeSess1?.parsed.events.first?.totalTokens == 670 &&
+               claudeSess1?.title.contains("sk_secret") == false,
+               "Claude streaming message.id deduplicated and title redacted")
+
+        let claudePart2 = """
+        {"type":"assistant","sessionId":"claude-s1","timestamp":"\(isoNext)","message":{"id":"msg_02","model":"claude-opus-4","usage":{"input_tokens":80,"cache_read_input_tokens":600,"output_tokens":200}}}
+        """ + "\n"
+        let claudeHandle = try FileHandle(forWritingTo: claudeLog)
+        try claudeHandle.seekToEnd()
+        try claudeHandle.write(contentsOf: Data(claudePart2.utf8))
+        try claudeHandle.close()
+        let claudeScan2 = engine.scan()
+        let claudeSess2 = claudeScan2.sessions.first { $0.parsed.provider == "claude" && $0.parsed.sessionId == "claude-s1" }
+        expect(claudeScan2.statistics.resumed == 1 && claudeSess2?.parsed.events.map(\.totalTokens) == [670, 880],
+               "Claude Code log resumes incrementally")
+
+        // 3. Gemini CLI JSON token identity (input+tool-cached, output+thoughts == total) & .project_root
+        let gemSlug = home.appendingPathComponent(".gemini/tmp/alphagate")
+        let gemChats = gemSlug.appendingPathComponent("chats")
+        try fm.createDirectory(at: gemChats, withIntermediateDirectories: true)
+        try Data("/Users/tester/Code/alphagate\n".utf8).write(to: gemSlug.appendingPathComponent(".project_root"))
+        let gemJSON = """
+        {
+          "sessionId": "gem-cli-001",
+          "startTime": "\(isoNow)",
+          "lastUpdated": "\(isoNext)",
+          "messages": [
+            {"type": "user", "content": "Check Gemini CLI accounting"},
+            {"type": "gemini", "timestamp": "\(isoNext)", "model": "gemini-3.1-pro-preview",
+             "tokens": {"input": 8282, "output": 338, "cached": 6788, "thoughts": 2011, "tool": 0, "total": 10631}}
+          ]
+        }
+        """
+        try Data(gemJSON.utf8).write(to: gemChats.appendingPathComponent("session-001.json"))
+        let multiScan = engine.scan()
+        let gemSess = multiScan.sessions.first { $0.parsed.provider == "gemini-cli" && $0.parsed.sessionId == "gem-cli-001" }
+        let gemEv = gemSess?.parsed.events.first
+        expect(gemSess?.project == "alphagate" && gemEv?.uncachedInput == 1494 && gemEv?.cacheRead == 6788 &&
+               gemEv?.output == 2349 && gemEv?.reasoning == 2011 && gemEv?.totalTokens == 10631,
+               "Gemini CLI preserves input+output+thoughts==total and resolves .project_root")
+
+        // 4. Strict quota isolation: Claude Code & Gemini CLI must never enter Codex or Antigravity quota pools
+        let bStart = now.addingTimeInterval(-1800)
+        var withReadings = multiScan
+        withReadings.quotaReadings = [
+            reading(bStart, 10, 0, pool: .gemini, period: .fiveHours),
+            reading(bStart, 1750, 20, pool: .gemini, period: .fiveHours),
+            reading(bStart, 10, 0, pool: .partner, period: .fiveHours),
+            reading(bStart, 1750, 20, pool: .partner, period: .fiveHours)
+        ]
+        let cycles = QuotaHistory.cycles(local: withReadings, merged: withReadings, now: now)
+        let partnerCycle = cycles.first { $0.pool == .partner && $0.period == .fiveHours }
+        let geminiCycle = cycles.first { $0.pool == .gemini && $0.period == .fiveHours }
+        expect(partnerCycle?.recordedTokens == 0, "standalone Claude Code tokens excluded from Antigravity Claude & GPT quota pool")
+        expect(geminiCycle?.recordedTokens == 1860, "standalone Gemini CLI tokens excluded from Antigravity Gemini quota pool")
+
+        // 5. Multi-dimensional search (branch, session ID, model), stepSeries contextDelta & multi-format exporter
+        let aggAll = engine.aggregate(multiScan, daysWindow: .d30, providerFilter: .all, search: "")
+        expect(aggAll.claudeBucket.totalTokens == 1550 && aggAll.geminiCLIBucket.totalTokens == 10631,
+               "separate Claude Code and Gemini CLI buckets")
+        let byBranch = engine.aggregate(multiScan, daysWindow: .d30, providerFilter: .all, search: "feat/claude-support")
+        expect(byBranch.matchedSessions == 1 && byBranch.sessions.first?.sessionId == "claude-s1", "search by git branch")
+        let byId = engine.aggregate(multiScan, daysWindow: .d30, providerFilter: .all, search: "gem-cli-001")
+        expect(byId.matchedSessions == 1 && byId.sessions.first?.provider == "gemini-cli", "search by session ID")
+        let byModel = engine.aggregate(multiScan, daysWindow: .d30, providerFilter: .all, search: "gemini-3.1-pro")
+        expect(byModel.matchedSessions == 1 && byModel.sessions.first?.sessionId == "gem-cli-001", "search by model")
+        let steps = engine.stepSeries(for: "agy-inc", provider: "antigravity", in: multiScan)
+        expect(steps.count == 2 && steps[0].contextDelta == 580 && steps[1].contextDelta == 700 && steps[1].reasoning == 30,
+               "stepSeries computes per-step contextDelta and reasoning")
+
+        expect(UsageExporter.csvField("=CMD()", guardFormula: true) == "'=CMD()", "spreadsheet formula injection guard")
+        let csvData = UsageExporter.exportSessionsCSV(snapshot: aggAll)
+        expect(csvData.starts(with: [0xEF, 0xBB, 0xBF]), "CSV includes UTF-8 BOM for Excel/Numbers")
+        let csvText = String(decoding: csvData.dropFirst(3), as: UTF8.self)
+        expect(csvText.contains("claude-s1") && csvText.contains("gem-cli-001") && !csvText.contains("/Users/tester/"),
+               "CSV exports sessions and anonymizes /Users/<user> paths")
+        let mdText = UsageExporter.markdownReport(snapshot: aggAll, daysWindow: .d30, providerFilter: .all)
+        expect(mdText.contains("Anthropic · Claude Code") && mdText.contains("Google · Gemini CLI"),
+               "Markdown report summarizes active extra sources")
+    }
+
     static func main() async throws {
         guard NSHomeDirectory().contains("TokenUsageTests."),
               UsageCollectorEngine.codexHome == NSHomeDirectory() + "/custom-codex" else { fatalError("Run scripts/test.sh") }
@@ -494,6 +633,7 @@ import SQLite3
         try await checkSync()
         try await checkPartnerSync()
         try checkPartnerToggle()
+        try checkExtraSourcesAndDiagnostics()
         try await checkUpdates()
         try checkSwap()
         print("Swift: \(checked) checks passed")

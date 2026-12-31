@@ -97,6 +97,12 @@ struct TokenUsageApp: App {
             CommandGroup(after: .toolbar) {
                 Button("刷新数据") { store.refreshAndSync() }
                     .keyboardShortcut("r")
+                Divider()
+                Button("导出当前视图 JSON…") { store.exportData(.json) }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                Button("导出会话明细 CSV…") { store.exportData(.sessionsCSV) }
+                Button("复制 Markdown 统计摘要") { store.copyMarkdownSummary() }
+                    .keyboardShortcut("c", modifiers: [.command, .option])
             }
         }
 
@@ -165,6 +171,8 @@ enum Entry {
                 "calls_30d": s.summary.calls,
                 "codex_tokens_30d": s.codexBucket.totalTokens,
                 "agy_tokens_30d": s.agyBucket.totalTokens,
+                "claude_tokens_30d": s.claudeBucket.totalTokens,
+                "gemini_cli_tokens_30d": s.geminiCLIBucket.totalTokens,
                 "cache_hit_rate": (s.summary.cacheHitRate * 100).rounded() / 100,
                 "today_tokens": s.today.totalTokens,
                 "quota_pct": currentPercent(s.rateLimit, s.rateLimit?.primary),

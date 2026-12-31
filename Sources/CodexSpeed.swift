@@ -21,18 +21,31 @@ enum CodexSpeed: String, Codable {
         }
     }
 
+    static func canonicalModel(_ raw: String) -> String {
+        var m = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let r = m.range(of: #"-\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) {
+            m.removeSubrange(r)
+        } else if let r = m.range(of: #"-\d{8}$"#, options: .regularExpression) {
+            m.removeSubrange(r)
+        }
+        for suffix in ["-preview", "-latest"] where m.hasSuffix(suffix) && m.count > suffix.count {
+            m.removeLast(suffix.count)
+        }
+        return m
+    }
+
     // Included usage, not purchased credits or API pricing.
     // https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=fast (2026-12-26)
     func multiplier(model: String, plan: String, date: Date) -> Double? {
         if self == .standard { return 1 }
-        let plan = plan.lowercased()
-        guard ["pro", "prolite", "pro_lite", "plus", "business", "team", "edu", "enterprise"].contains(plan)
+        let normalizedPlan = plan.lowercased().filter { $0.isLetter || $0.isNumber }
+        guard ["pro", "prolite", "pro100", "pro200", "pro500", "plus", "business", "team", "edu", "enterprise"].contains(normalizedPlan)
         else { return nil }
-        let model = model.lowercased()
+        let model = Self.canonicalModel(model)
         if self == .fast {
-            if plan == "business" || plan == "team" {
-                // The Business promotion ends after December 31, 2026, Pacific time.
-                guard date.timeIntervalSince1970 < 1_798_790_400 else { return nil }
+            // The Business & Team 1x fast promotion runs through December 31, 2026 PT,
+            // after which standard model-tier fast multipliers apply.
+            if (normalizedPlan == "business" || normalizedPlan == "team") && date.timeIntervalSince1970 < 1_798_790_400 {
                 return 1
             }
             switch model {

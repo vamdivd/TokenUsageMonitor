@@ -18,6 +18,28 @@ final class UsageStore: ObservableObject {
     @Published private(set) var quotaTraces: [QuotaSlot: QuotaTrace] = [:]
     @Published var selectedTrend: QuotaSlot?
 
+    @Published var monitorClaudeCode: Bool = ExtraSourcePreference.claudeEnabled {
+        didSet {
+            guard monitorClaudeCode != oldValue else { return }
+            engine.monitorClaudeCode = monitorClaudeCode
+            if liveMode { ExtraSourcePreference.claudeEnabled = monitorClaudeCode }
+            if !monitorClaudeCode && providerFilter == .claude { providerFilter = .all }
+            quotaPreferenceRevision &+= 1
+            if liveMode { refresh() }
+        }
+    }
+
+    @Published var monitorGeminiCLI: Bool = ExtraSourcePreference.geminiCLIEnabled {
+        didSet {
+            guard monitorGeminiCLI != oldValue else { return }
+            engine.monitorGeminiCLI = monitorGeminiCLI
+            if liveMode { ExtraSourcePreference.geminiCLIEnabled = monitorGeminiCLI }
+            if !monitorGeminiCLI && providerFilter == .geminiCLI { providerFilter = .all }
+            quotaPreferenceRevision &+= 1
+            if liveMode { refresh() }
+        }
+    }
+
     @Published private(set) var monitorPartnerQuota = PartnerQuotaPreference.enabled {
         didSet {
             guard monitorPartnerQuota != oldValue else { return }
@@ -123,6 +145,7 @@ final class UsageStore: ObservableObject {
         }
     }
     @Published var projectFilter: String? = nil { didSet { reaggregate() } }
+    @Published var branchFilter: String? = nil { didSet { reaggregate() } }
     @Published var dayFilter: Date? = nil { didSet { reaggregate() } }
     @Published var hourFilter: Int? = nil { didSet { reaggregate() } }
     @Published var modelFilter: String? = nil { didSet { reaggregate() } }
@@ -527,6 +550,7 @@ final class UsageStore: ObservableObject {
         let provider: ProviderFilter
         let device: String
         let project: String?
+        let branch: String?
         let day: Date?
         let hour: Int?
         let model: String?
@@ -536,18 +560,19 @@ final class UsageStore: ObservableObject {
         func aggregate(_ merged: ScanResult, using engine: UsageCollectorEngine,
                        overview: DashboardSnapshot?) -> DashboardSnapshot {
             if let overview, days == .d30, provider == .all, device == "all", project == nil,
-               day == nil, hour == nil, model == nil, !hideAutomated, query.isEmpty {
+               branch == nil, day == nil, hour == nil, model == nil, !hideAutomated, query.isEmpty {
                 return overview
             }
             return engine.aggregate(merged, daysWindow: days, providerFilter: provider, deviceFilter: device,
-                                    projectFilter: project, dayFilter: day, hourFilter: hour,
+                                    projectFilter: project, branchFilter: branch, dayFilter: day, hourFilter: hour,
                                     modelFilter: model, hideAutomatedSessions: hideAutomated, search: query)
         }
     }
 
     private var filters: Filters {
         Filters(days: daysWindow, provider: providerFilter, device: deviceFilter, project: projectFilter,
-                day: dayFilter, hour: hourFilter, model: modelFilter, hideAutomated: hideAutomatedSessions,
+                branch: branchFilter, day: dayFilter, hour: hourFilter, model: modelFilter,
+                hideAutomated: hideAutomatedSessions,
                 query: search.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
@@ -582,7 +607,13 @@ final class UsageStore: ObservableObject {
                     self.refresh(force: force)
                     return
                 }
+                let prevRevision = self.rawLocalScan?.dataRevision
                 self.rawLocalScan = raw
+                let sameDay = self.overview.map { Formatters.calendarUTC8.isDate($0.generatedAt, inSameDayAs: Date()) } ?? false
+                if !force, prevRevision != nil, prevRevision == raw.dataRevision, sameDay, self.overview != nil {
+                    self.runPendingSync()
+                    return
+                }
                 self.rebuildMergedScanAndAggregate()
                 self.runPendingSync()
             }
@@ -704,9 +735,16 @@ final class UsageStore: ObservableObject {
 
     func drillDownToProject(_ projectName: String) {
         projectFilter = projectName
+        branchFilter = nil
         dayFilter = nil
         hourFilter = nil
         modelFilter = nil
+        selectedSessionId = nil
+        page = .sessions
+    }
+
+    func drillDownToBranch(_ branchName: String) {
+        branchFilter = branchName
         selectedSessionId = nil
         page = .sessions
     }
@@ -715,6 +753,7 @@ final class UsageStore: ObservableObject {
         dayFilter = Formatters.calendarUTC8.startOfDay(for: date)
         hourFilter = nil
         projectFilter = nil
+        branchFilter = nil
         modelFilter = nil
         clearAllChartSelections()
         selectedSessionId = nil
@@ -933,6 +972,7 @@ final class UsageStore: ObservableObject {
 
     func clearSessionDrillFilters() {
         projectFilter = nil
+        branchFilter = nil
         dayFilter = nil
         hourFilter = nil
         modelFilter = nil
@@ -946,6 +986,13 @@ final class UsageStore: ObservableObject {
     var inspectedSessionSteps: [SessionStepPoint] {
         guard let sel = inspectedSession, let merged = lastMergedScan else { return [] }
         return engine.stepSeries(for: sel.sessionId, provider: sel.provider, in: merged)
+    }
+
+    var inspectedSessionSpeed: SpeedTotals? {
+        guard let sel = inspectedSession, sel.provider == "codex", sel.isLocalDevice,
+              let merged = lastMergedScan else { return nil }
+        let plan = overview?.rateLimit?.planType ?? "unknown"
+        return engine.sessionSpeedTotals(for: sel.sessionId, in: merged, plan: plan)
     }
 
     func copyRemoteSyncSetupCommand() {
@@ -986,18 +1033,23 @@ final class UsageStore: ObservableObject {
     private func restartTimer() {
         timer?.invalidate()
         guard refreshIntervalSeconds > 0 else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(refreshIntervalSeconds), repeats: true) { [weak self] _ in
+        let interval = TimeInterval(refreshIntervalSeconds)
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        t.tolerance = min(15.0, max(2.0, interval * 0.15))
+        timer = t
     }
 
     private func startCodexTimer() {
         codexTimer?.invalidate()
         guard liveMode, codexPollingEnabled, !isSystemSleeping else { return }
         requestCodexQuota(.scheduled)
-        codexTimer = Timer.scheduledTimer(withTimeInterval: CodexQuotaPolling.interval, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: CodexQuotaPolling.interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.requestCodexQuota(.scheduled) }
         }
+        t.tolerance = 30.0
+        codexTimer = t
     }
 
     func requestCodexQuota(_ trigger: CodexQuotaPolling.Trigger) {
@@ -1026,9 +1078,11 @@ final class UsageStore: ObservableObject {
 
     private func startGistTimer() {
         gistTimer?.invalidate()
-        gistTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.triggerAutoGistSyncIfNeeded(force: false) }
         }
+        t.tolerance = 60.0
+        gistTimer = t
     }
 
     private func startAgyCliQuotaTimer() {
@@ -1036,13 +1090,19 @@ final class UsageStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
             self?.refreshAgyCloudQuotaInBackground()
         }
-        agyCliTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshAgyCloudQuotaInBackground() }
         }
+        t.tolerance = 25.0
+        agyCliTimer = t
     }
 
     private func refreshAgyCloudQuotaInBackground() {
         guard !isSystemSleeping, !isRefreshingAgyCli else { return }
+        // Skip spawning an external CLI subprocess when the local daemon already returned live quotas recently.
+        if let lastDaemon = engine.lastLiveAgyDaemonSuccessAt, Date().timeIntervalSince(lastDaemon) < 170 {
+            return
+        }
         isRefreshingAgyCli = true
         let eng = engine
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -1311,9 +1371,11 @@ final class UsageStore: ObservableObject {
         guard liveMode, !isSystemSleeping, Bundle.main.bundleURL.pathExtension == "app" else { return }
         // On wake, avoid checking again after a very short sleep.
         if lastUpdateCheck.map({ Date().timeIntervalSince($0) >= 300 }) ?? true { checkForUpdatesNow() }
-        releaseTimer = Timer.scheduledTimer(withTimeInterval: AppUpdater.interval, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: AppUpdater.interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkForUpdatesNow() }
         }
+        t.tolerance = 180.0
+        releaseTimer = t
     }
 
     func checkForUpdatesNow() {
@@ -1821,30 +1883,42 @@ final class UsageStore: ObservableObject {
     }
 
     func exportJSON() {
-        if page == .quotaHistory { exportQuotaHistory(); return }
+        exportData(.json)
+    }
+
+    func exportData(_ format: UsageExportFormat) {
+        if page == .quotaHistory && format == .json {
+            exportQuotaHistory()
+            return
+        }
         guard let snap = snapshot else { return }
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "token-usage-\(Formatters.dayFormatter.string(from: Date())).json"
+        let todayStr = Formatters.dayFormatter.string(from: Date())
+        panel.nameFieldStringValue = format.defaultFilename(dateString: todayStr)
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        func b(_ x: UsageBucket) -> [String: Any] {
-            ["calls": x.calls, "uncached_input": x.uncachedInput, "cache_read": x.cacheRead, "cache_write": x.cacheWrite,
-             "output": x.output, "reasoning": x.reasoning, "total_tokens": x.totalTokens,
-             "cache_hit_rate_pct": (x.cacheHitRate * 100).rounded() / 100, "est_cost_usd": (x.estCostUSD * 100).rounded() / 100]
+        do {
+            let data = try UsageExporter.encode(
+                format: format,
+                snapshot: snap,
+                daysWindow: daysWindow,
+                providerFilter: providerFilter,
+                deviceFilter: deviceFilter
+            )
+            try data.write(to: url, options: .atomic)
+        } catch {
+            NSApp.presentError(error)
         }
-        let payload: [String: Any] = [
-            "timezone": "UTC+8",
-            "window": daysWindow.longLabel,
-            "provider": providerFilter.rawValue,
-            "device_filter": deviceFilter,
-            "summary": b(snap.summary),
-            "codex": b(snap.codexBucket),
-            "antigravity": b(snap.agyBucket),
-            "projects": snap.projects.map { ["project": $0.project, "path": $0.projectPath, "sessions": $0.sessionCount, "metrics": b($0.bucket)] },
-            "models": snap.models.map { ["provider": $0.provider, "model": $0.model, "metrics": b($0.bucket)] }
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: url)
-        }
+    }
+
+    func copyMarkdownSummary() {
+        guard let snap = snapshot else { return }
+        let md = UsageExporter.markdownReport(
+            snapshot: snap,
+            daysWindow: daysWindow,
+            providerFilter: providerFilter
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
     }
 }

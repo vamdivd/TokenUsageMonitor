@@ -53,6 +53,13 @@ extension MonitorTests {
         expect(CodexSpeed.fast.multiplier(model: model, plan: "unknown", date: now) == nil, "no plan no fast assumption")
         expect(CodexSpeed.fast.multiplier(model: model, plan: "business", date: Date(timeIntervalSince1970: 1_798_790_399)) == 1,
                "temporary Business rate")
+        expect(CodexSpeed.fast.multiplier(model: model, plan: "business", date: Date(timeIntervalSince1970: 1_798_790_400)) == 2 &&
+               CodexSpeed.fast.multiplier(model: "gpt-6.1-sol", plan: "team", date: Date(timeIntervalSince1970: 1_798_790_400)) == 2.5,
+               "post-promotion Business and Team fall back to model tier multipliers")
+        expect(CodexSpeed.fast.multiplier(model: "gpt-6.3-astra-2026-12-01", plan: "pro-200", date: now) == 2 &&
+               CodexSpeed.fast.multiplier(model: "gpt-6.2-sol-preview", plan: "pro500", date: now) == 2 &&
+               CodexSpeed.fast.multiplier(model: "unlisted-2026-12-01", plan: "pro", date: now) == nil,
+               "date/preview suffixes and Pro tiers normalized without guessing unknown models")
         expect(CodexSpeed(tier: "ultrafast") == .ultrafast && CodexSpeed(tier: "auto") == nil, "ultrafast distinguished from fast")
         var totals = SpeedTotals()
         let fast = event(start, 90, model, cache: 80, speed: .fast)

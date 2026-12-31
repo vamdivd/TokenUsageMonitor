@@ -19,6 +19,12 @@ enum Palette {
     static let partner = accent(
         NSColor(srgbRed: 0.44, green: 0.20, blue: 0.75, alpha: 1),
         NSColor(srgbRed: 0.78, green: 0.65, blue: 1, alpha: 1))
+    static let claude = accent(
+        NSColor(srgbRed: 0.78, green: 0.32, blue: 0.14, alpha: 1),
+        NSColor(srgbRed: 0.96, green: 0.58, blue: 0.39, alpha: 1))
+    static let geminiCLI = accent(
+        NSColor(srgbRed: 0.02, green: 0.49, blue: 0.57, alpha: 1),
+        NSColor(srgbRed: 0.34, green: 0.85, blue: 0.91, alpha: 1))
 
     static let action = Color(nsColor: .systemBlue)
     // System orange is intended for graphics. Give small changes stronger text contrast.
@@ -30,8 +36,23 @@ enum Palette {
     static let fresh = Color(nsColor: .systemBlue)
     static let output = Color(nsColor: .systemOrange)
 
-    static func provider(_ p: String) -> Color { p == "codex" ? codex : agy }
-    static func providerName(_ p: String) -> String { p == "codex" ? "Codex" : "Antigravity" }
+    static func provider(_ p: String) -> Color {
+        switch p {
+        case "codex": return codex
+        case "claude": return claude
+        case "gemini-cli": return geminiCLI
+        default: return agy
+        }
+    }
+
+    static func providerName(_ p: String) -> String {
+        switch p {
+        case "codex": return "Codex"
+        case "claude": return "Claude Code"
+        case "gemini-cli": return "Gemini CLI"
+        default: return "Antigravity"
+        }
+    }
 
     static func sourceName(_ tag: String) -> String {
         switch tag {
@@ -39,6 +60,10 @@ enum Palette {
         case "codex-archived": return "Codex 归档"
         case "ducxMax", "ducxMax-archive": return "Codex 历史"
         case "agy-cli": return "Antigravity CLI"
+        case "claude-code": return "Claude Code"
+        case "claude-subagent": return "Claude 子代理"
+        case "gemini-cli": return "Gemini CLI"
+        case "gemini-cli-subagent": return "Gemini CLI 子代理"
         default: return "Antigravity"
         }
     }
@@ -61,8 +86,8 @@ enum Palette {
     })
     static let separator = Color(nsColor: .separatorColor)
 
-    static let providerDomain = ["Codex", "Antigravity"]
-    static let providerRange: [Color] = [codex, agy]
+    static let providerDomain = ["Codex", "Antigravity", "Claude Code", "Gemini CLI"]
+    static let providerRange: [Color] = [codex, agy, claude, geminiCLI]
     static let typeDomain = ["缓存读取", "新增输入", "输出"]
     static let typeRange: [Color] = [cache, fresh, output]
     static let nonCachedDomain = ["新增输入", "输出"]

@@ -16,16 +16,34 @@ final class PricingResolver {
     private var defaultRate = ModelRate(input: 2.50, cachedInput: 0.25, cacheWrite: 3.125, output: 10.00)
     private var models: [String: ModelRate] = [:]
     private var resolved: [String: ModelRate] = [:]
+    private var loadedSignature: String = ""
     private let lock = NSLock()
 
     init() {
-        reload()
+        _ = reloadIfNeeded()
     }
 
-    func reload() {
+    @discardableResult
+    func reloadIfNeeded() -> Bool {
         let userPluginPath = NSString(string: "~/.gemini/config/plugins/token-usage-monitor/pricing.json").expandingTildeInPath
+        var st = Darwin.stat()
+        let hasUserFile = stat(userPluginPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+        let sig: String
+        if hasUserFile {
+            sig = "user:\(st.st_ino):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_size)"
+        } else {
+            sig = "bundle"
+        }
+
+        lock.lock()
+        if sig == loadedSignature {
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
+
         var data: Data?
-        if FileManager.default.fileExists(atPath: userPluginPath) {
+        if hasUserFile {
             data = try? Data(contentsOf: URL(fileURLWithPath: userPluginPath))
         }
         if data == nil, let bundleURL = Bundle.main.url(forResource: "pricing", withExtension: "json") {
@@ -33,10 +51,11 @@ final class PricingResolver {
         }
         guard let raw = data,
               let json = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
-            return
+            return false
         }
         lock.lock()
         defer { lock.unlock() }
+        loadedSignature = sig
         resolved.removeAll(keepingCapacity: true)
         if let defDict = json["default"] as? [String: Any] {
             defaultRate = Self.parseRate(defDict, fallback: defaultRate)
@@ -48,6 +67,14 @@ final class PricingResolver {
             }
             models = next
         }
+        return true
+    }
+
+    func reload() {
+        lock.lock()
+        loadedSignature = ""
+        lock.unlock()
+        _ = reloadIfNeeded()
     }
 
     private static func parseRate(_ d: [String: Any], fallback: ModelRate) -> ModelRate {
@@ -124,10 +151,77 @@ final class UsageCollectorEngine: @unchecked Sendable {
     // The regular scan and a background CLI poll can finish after the switch changes.
     private let preferenceLock = NSLock()
     private var partnerEnabled = PartnerQuotaPreference.enabled
+    private var claudeSourceEnabled = ExtraSourcePreference.claudeEnabled
+    private var geminiCLISourceEnabled = ExtraSourcePreference.geminiCLIEnabled
+    private var lastDaemonSuccessDate: Date?
+    private var cachedDaemonPlan: (pid: Int32, port: Int, plan: String, fetchedAt: Date)?
+
     var monitorPartnerQuota: Bool {
         get { preferenceLock.withLock { partnerEnabled } }
         set { preferenceLock.withLock { partnerEnabled = newValue } }
     }
+    var monitorClaudeCode: Bool {
+        get { preferenceLock.withLock { claudeSourceEnabled } }
+        set { preferenceLock.withLock { claudeSourceEnabled = newValue } }
+    }
+    var monitorGeminiCLI: Bool {
+        get { preferenceLock.withLock { geminiCLISourceEnabled } }
+        set { preferenceLock.withLock { geminiCLISourceEnabled = newValue } }
+    }
+    var lastLiveAgyDaemonSuccessAt: Date? {
+        preferenceLock.withLock { lastDaemonSuccessDate }
+    }
+
+    private struct FastStat: Equatable {
+        let mtime: Date
+        let mtimeSec: TimeInterval
+        let size: UInt64
+        let inode: UInt64
+        let isRegular: Bool
+    }
+
+    private static func fastStat(_ path: String) -> FastStat? {
+        var st = Darwin.stat()
+        guard stat(path, &st) == 0 else { return nil }
+        let sec = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) * 1e-9
+        return FastStat(
+            mtime: Date(timeIntervalSince1970: sec),
+            mtimeSec: sec,
+            size: UInt64(max(0, st.st_size)),
+            inode: st.st_ino,
+            isRegular: (st.st_mode & S_IFMT) == S_IFREG
+        )
+    }
+
+    private static func sqliteFileSignature(_ dbPath: String) -> String {
+        guard let main = fastStat(dbPath) else { return "\(dbPath):missing" }
+        let wal = fastStat(dbPath + "-wal")
+        return "\(dbPath):\(main.inode):\(main.mtimeSec):\(main.size):\(wal?.mtimeSec ?? 0):\(wal?.size ?? 0)"
+    }
+
+    private var cachedCodexMetaSig: [String] = []
+    private var cachedCodexMeta: [String: CodexThreadMeta] = [:]
+    private var cachedAgyMetaSig: [String] = []
+    private var cachedAgyMeta: [String: AgyConvMeta] = [:]
+
+    private struct CachedSessionState {
+        let enriched: [EnrichedSession]
+        let codexFiles: [ParsedSessionFile]
+        let agyFiles: [ParsedSessionFile]
+        let latestLogRL: RateLimitSnapshot?
+        let flags: (partner: Bool, claude: Bool, gemini: Bool)
+    }
+    private var cachedSessionState: CachedSessionState?
+
+    private struct CachedScanReuse {
+        let result: ScanResult
+        let scanAt: Date
+        let dayStart: Date
+        let nextTransition: Date?
+        let includePartner: Bool
+    }
+    private var cachedScanReuse: CachedScanReuse?
+    private var currentDataRevision: UInt64 = 0
 
     private var diskCache: SessionCache?
     private var retryCacheWrite = false
@@ -297,6 +391,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
     private static let needleUserMessage = Data("\"user_message\"".utf8)
     private static let needleInputTokens = Data("\"input_tokens\"".utf8)
     private static let needleUserInput = Data("\"USER_INPUT\"".utf8)
+    private static let needleUsage = Data("\"usage\"".utf8)
+    private static let needleSummary = Data("\"summary\"".utf8)
+    private static let needleRoleUser = Data("\"user\"".utf8)
 
     private static func extractCleanCodexPrompt(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -304,7 +401,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
         let skipPrefixes = [
             "# AGENTS.md", "<INSTRUCTIONS", "<environment_context",
             "<permissions", "<user_instructions", "<subagent_notification",
-            "<system", "<collaboration_mode"
+            "<system", "<collaboration_mode", "<command-message", "<local-command",
+            "<command-name", "<caveat"
         ]
         for pref in skipPrefixes where trimmed.hasPrefix(pref) {
             return nil
@@ -572,19 +670,44 @@ final class UsageCollectorEngine: @unchecked Sendable {
         return RateLimitWindowInfo(usedPercent: pct, windowMinutes: wMin, resetsAt: resetDate)
     }
 
-    private func parseAgyFile(path: String, sourceTag: String, mtime: Date, data: Data) -> ParsedSessionFile {
+    private func parseAgyFile(path: String, sourceTag: String, mtime: Date, data: Data,
+                              previous: FileCacheRecord?) -> (ParsedSessionFile, AgyCheckpoint?, Bool) {
         // .../<agyHome>/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+        var digest = SHA256()
+        let prefixSize: Int = {
+            guard let prev = previous, let cp = prev.agyCheckpoint,
+                  prev.fileSize < UInt64(data.count),
+                  cp.stepKeys.count == prev.parsed.events.count else { return 0 }
+            return Int(prev.fileSize)
+        }()
+        var offset = 0
+        if prefixSize > 0, let cp = previous?.agyCheckpoint {
+            digest.update(data: data.prefix(prefixSize))
+            if Data(digest.finalize()) == cp.prefixDigest {
+                offset = prefixSize
+            }
+        }
+        digest.update(data: data.dropFirst(prefixSize))
+
         let convDir = (((path as NSString).deletingLastPathComponent as NSString)
             .deletingLastPathComponent as NSString)
             .deletingLastPathComponent
         let sessionId = (convDir as NSString).lastPathComponent
 
-        var firstSnippet = ""
-        var defaultModel = ""
+        let seed = offset > 0 ? previous : nil
+        var firstSnippet = seed?.parsed.firstUserSnippet ?? ""
+        var defaultModel = seed?.parsed.defaultModel ?? ""
         var stepMap: [Int: UsageEvent] = [:]
-        var fallbackSeq = 1_000_000
+        if let seed, let cp = seed.agyCheckpoint {
+            stepMap.reserveCapacity(cp.stepKeys.count + 8)
+            for (k, ev) in zip(cp.stepKeys, seed.parsed.events) {
+                stepMap[k] = ev
+            }
+        }
+        var fallbackSeq = seed?.agyCheckpoint?.fallbackSeq ?? 1_000_000
+        var canResume = data.last == 0x0A
 
-        Self.scanJSONLLines(data) { lineData in
+        Self.scanJSONLLines(data, from: offset) { lineData in
             let hasInputTok = lineData.range(of: Self.needleInputTokens) != nil
             let needSnippet = firstSnippet.isEmpty && lineData.range(of: Self.needleUserInput) != nil
             if !hasInputTok && !needSnippet { return }
@@ -611,7 +734,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
             if inTok + crTok + cwTok + outTok <= 0 { return }
 
-            let evDate = self.parseISODate(obj["created_at"] ?? obj["timestamp"], fallback: mtime)
+            let parsedDate = self.parseISODate(obj["created_at"] ?? obj["timestamp"], fallback: .distantPast)
+            if parsedDate == .distantPast { canResume = false }
+            let evDate = parsedDate == .distantPast ? mtime : parsedDate
             let model = (obj["model"] as? String) ?? (defaultModel.isEmpty ? "antigravity-unknown" : defaultModel)
             defaultModel = model
 
@@ -619,8 +744,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
             if let sIdx = (obj["step_index"] as? NSNumber)?.intValue {
                 key = sIdx
             } else {
-                fallbackSeq += 1
-                key = fallbackSeq
+               fallbackSeq += 1
+               key = fallbackSeq
             }
 
             let totalIn = inTok + crTok + cwTok
@@ -636,8 +761,14 @@ final class UsageCollectorEngine: @unchecked Sendable {
             )
         }
 
-        let orderedEvents = stepMap.keys.sorted().compactMap { stepMap[$0] }
-        return ParsedSessionFile(
+        let sortedKeys = stepMap.keys.sorted()
+        let orderedEvents = sortedKeys.compactMap { stepMap[$0] }
+        let checkpoint = canResume ? AgyCheckpoint(
+            prefixDigest: Data(digest.finalize()),
+            fallbackSeq: fallbackSeq,
+            stepKeys: sortedKeys
+        ) : nil
+        let file = ParsedSessionFile(
             provider: "antigravity",
             sourceTag: sourceTag,
             sessionId: sessionId,
@@ -652,50 +783,366 @@ final class UsageCollectorEngine: @unchecked Sendable {
             quotaSamples: [],
             events: orderedEvents
         )
+        return (file, checkpoint, offset > 0)
+    }
+
+    // MARK: Claude Code & Gemini CLI Parsers
+
+    private func findGeminiCLIChats(in geminiHome: String) -> [(path: String, projectRoot: String)] {
+        let tmpDir = (geminiHome as NSString).appendingPathComponent("tmp")
+        let fm = FileManager.default
+        guard let projectDirs = try? fm.contentsOfDirectory(atPath: tmpDir) else { return [] }
+
+        var invertedProjects: [String: String] = [:]
+        let projectsJsonPath = (geminiHome as NSString).appendingPathComponent("projects.json")
+        if let raw = try? Data(contentsOf: URL(fileURLWithPath: projectsJsonPath)),
+           let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+           let map = obj["projects"] as? [String: String] {
+            for (projPath, slug) in map where !projPath.isEmpty && !slug.isEmpty {
+                invertedProjects[slug] = projPath
+            }
+        }
+
+        var results: [(path: String, projectRoot: String)] = []
+        for slug in projectDirs.sorted() where !slug.hasPrefix(".") {
+            let slugPath = (tmpDir as NSString).appendingPathComponent(slug)
+            let chatsDir = (slugPath as NSString).appendingPathComponent("chats")
+            guard let chatFiles = try? fm.contentsOfDirectory(atPath: chatsDir) else { continue }
+
+            let rootMarkerPath = (slugPath as NSString).appendingPathComponent(".project_root")
+            var resolvedRoot = ""
+            if let rootData = try? Data(contentsOf: URL(fileURLWithPath: rootMarkerPath)),
+               let rootStr = String(data: rootData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rootStr.isEmpty {
+                resolvedRoot = rootStr
+            } else if let mapped = invertedProjects[slug] {
+                resolvedRoot = mapped
+            }
+
+            for name in chatFiles.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
+                results.append(((chatsDir as NSString).appendingPathComponent(name), resolvedRoot))
+            }
+        }
+        return results
+    }
+
+    private func parseClaudeFile(path: String, mtime: Date, data: Data,
+                                 previous: FileCacheRecord?) -> (ParsedSessionFile, ClaudeCheckpoint?, Bool) {
+        var digest = SHA256()
+        let prefixSize: Int = {
+            guard let prev = previous, let cp = prev.claudeCheckpoint,
+                  prev.fileSize < UInt64(data.count),
+                  cp.messageKeys.count == prev.parsed.events.count else { return 0 }
+            return Int(prev.fileSize)
+        }()
+        var offset = 0
+        if prefixSize > 0, let cp = previous?.claudeCheckpoint {
+            digest.update(data: data.prefix(prefixSize))
+            if Data(digest.finalize()) == cp.prefixDigest {
+                offset = prefixSize
+            }
+        }
+        digest.update(data: data.dropFirst(prefixSize))
+
+        let seed = offset > 0 ? previous : nil
+        let baseName = (path as NSString).lastPathComponent
+        var sessionId = seed?.parsed.sessionId ?? extractUUID(from: baseName) ?? (baseName as NSString).deletingPathExtension
+        var cwd = seed?.parsed.cwd ?? ""
+        var gitBranch = seed?.parsed.gitBranch ?? ""
+        var defaultModel = seed?.parsed.defaultModel ?? ""
+        var firstSnippet = seed?.parsed.firstUserSnippet ?? ""
+        var isSidechain = path.contains("/subagents/") || seed?.parsed.sourceTag == "claude-subagent"
+        var fallbackSeq = seed?.claudeCheckpoint?.fallbackSeq ?? 0
+
+        var orderedKeys: [String] = []
+        var eventByKey: [String: UsageEvent] = [:]
+        if let seed, let cp = seed.claudeCheckpoint {
+            orderedKeys = cp.messageKeys
+            eventByKey.reserveCapacity(cp.messageKeys.count + 8)
+            for (k, ev) in zip(cp.messageKeys, seed.parsed.events) {
+                eventByKey[k] = ev
+            }
+        }
+        var canResume = data.last == 0x0A
+
+        Self.scanJSONLLines(data, from: offset) { lineData in
+            let hasUsage = lineData.range(of: Self.needleUsage) != nil
+            let needPrompt = firstSnippet.isEmpty
+                && (lineData.range(of: Self.needleRoleUser) != nil || lineData.range(of: Self.needleSummary) != nil)
+            if !hasUsage && !needPrompt { return }
+
+            guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                return
+            }
+
+            if let sid = obj["sessionId"] as? String, !sid.isEmpty, !path.contains("/subagents/") {
+                sessionId = sid
+            }
+            if cwd.isEmpty, let c = obj["cwd"] as? String, !c.isEmpty {
+                cwd = c
+            }
+            if gitBranch.isEmpty, let br = obj["gitBranch"] as? String, !br.isEmpty {
+                gitBranch = br
+            }
+            if (obj["isSidechain"] as? Bool) == true {
+                isSidechain = true
+            }
+
+            let otype = (obj["type"] as? String) ?? ""
+            if otype == "summary", let sum = obj["summary"] as? String,
+               let clean = Self.extractCleanCodexPrompt(sum) {
+                firstSnippet = clean
+            } else if firstSnippet.isEmpty && otype == "user" {
+                let msg = obj["message"] as? [String: Any]
+                let content = msg?["content"] ?? obj["content"]
+                if let text = content as? String, let clean = Self.extractCleanCodexPrompt(text) {
+                    firstSnippet = clean
+                } else if let items = content as? [[String: Any]] {
+                    for it in items {
+                        if (it["type"] as? String ?? "text") == "text",
+                           let txt = it["text"] as? String,
+                           let clean = Self.extractCleanCodexPrompt(txt) {
+                            firstSnippet = clean
+                            break
+                        }
+                    }
+                }
+            }
+
+            guard hasUsage else { return }
+            let msg = obj["message"] as? [String: Any]
+            guard let u = (msg?["usage"] as? [String: Any]) ?? (obj["usage"] as? [String: Any]) else {
+                return
+            }
+
+            let uncachedIn = max(0, (u["input_tokens"] as? NSNumber)?.int64Value ?? 0)
+            let cRead = max(0, (u["cache_read_input_tokens"] as? NSNumber)?.int64Value ?? 0)
+            var cWrite = max(0, (u["cache_creation_input_tokens"] as? NSNumber)?.int64Value ?? 0)
+            if cWrite == 0, let cc = u["cache_creation"] as? [String: Any] {
+                let e5 = (cc["ephemeral_5m_input_tokens"] as? NSNumber)?.int64Value ?? 0
+                let e1h = (cc["ephemeral_1h_input_tokens"] as? NSNumber)?.int64Value ?? 0
+                cWrite = max(0, e5 + e1h)
+            }
+            let outTok = max(0, (u["output_tokens"] as? NSNumber)?.int64Value ?? 0)
+            if uncachedIn + cRead + cWrite + outTok <= 0 { return }
+
+            let rawModel = (msg?["model"] as? String) ?? (obj["model"] as? String) ?? ""
+            if rawModel == "<synthetic>" { return }
+            let model = !rawModel.isEmpty ? rawModel : (defaultModel.isEmpty ? "claude-sonnet-4" : defaultModel)
+            defaultModel = model
+
+            let parsedDate = self.parseISODate(obj["timestamp"] ?? obj["createdAt"], fallback: .distantPast)
+            if parsedDate == .distantPast { canResume = false }
+            let evDate = parsedDate == .distantPast ? mtime : parsedDate
+
+            let key: String
+            if let mid = msg?["id"] as? String, !mid.isEmpty {
+                key = mid
+            } else if let uid = obj["uuid"] as? String, !uid.isEmpty {
+                key = "u:" + uid
+            } else {
+                fallbackSeq += 1
+                key = "seq:\(fallbackSeq)"
+            }
+
+            if let existing = eventByKey[key] {
+                let mergedIn = max(existing.uncachedInput, uncachedIn)
+                let mergedRead = max(existing.cacheRead, cRead)
+                let mergedWrite = max(existing.cacheWrite, cWrite)
+                let mergedOut = max(existing.output, outTok)
+                eventByKey[key] = UsageEvent(
+                    timestamp: max(existing.timestamp, evDate),
+                    model: model,
+                    uncachedInput: mergedIn,
+                    cacheRead: mergedRead,
+                    cacheWrite: mergedWrite,
+                    output: mergedOut,
+                    reasoning: max(existing.reasoning, 0),
+                    contextSize: mergedIn + mergedRead + mergedWrite + mergedOut
+                )
+            } else {
+                orderedKeys.append(key)
+                let totIn = uncachedIn + cRead + cWrite
+                eventByKey[key] = UsageEvent(
+                    timestamp: evDate,
+                    model: model,
+                    uncachedInput: uncachedIn,
+                    cacheRead: cRead,
+                    cacheWrite: cWrite,
+                    output: outTok,
+                    reasoning: 0,
+                    contextSize: totIn + outTok
+                )
+            }
+        }
+
+        let orderedEvents = orderedKeys.compactMap { eventByKey[$0] }
+        let ctxWin: Int64 = defaultModel.lowercased().contains("1m") ? 1_000_000 : 200_000
+        let checkpoint = canResume ? ClaudeCheckpoint(
+            prefixDigest: Data(digest.finalize()),
+            fallbackSeq: fallbackSeq,
+            messageKeys: orderedKeys
+        ) : nil
+        let file = ParsedSessionFile(
+            provider: "claude",
+            sourceTag: isSidechain ? "claude-subagent" : "claude-code",
+            sessionId: sessionId,
+            filePath: path,
+            fileMtime: mtime,
+            cwd: cwd,
+            gitBranch: gitBranch,
+            firstUserSnippet: firstSnippet,
+            defaultModel: defaultModel,
+            contextWindow: ctxWin,
+            rateLimit: nil,
+            quotaSamples: [],
+            events: orderedEvents
+        )
+        return (file, checkpoint, offset > 0)
+    }
+
+    private func parseGeminiCLIFile(path: String, projectRoot: String, mtime: Date, data: Data) -> ParsedSessionFile {
+        let baseName = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ParsedSessionFile(
+                provider: "gemini-cli", sourceTag: "gemini-cli", sessionId: baseName,
+                filePath: path, fileMtime: mtime, cwd: projectRoot, gitBranch: "",
+                firstUserSnippet: "", defaultModel: "", contextWindow: 1_048_576,
+                rateLimit: nil, quotaSamples: [], events: []
+            )
+        }
+
+        let sessionId = (root["sessionId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? baseName
+        let kind = ((root["kind"] as? String) ?? "").lowercased()
+        let isSub = kind == "subagent"
+        let fallbackSessionDate = parseISODate(root["lastUpdated"] ?? root["startTime"], fallback: mtime)
+        let messages = (root["messages"] as? [[String: Any]]) ?? []
+
+        var firstSnippet = ""
+        var defaultModel = ""
+        var events: [UsageEvent] = []
+
+        for m in messages {
+            let mtype = ((m["type"] as? String) ?? "").lowercased()
+            if firstSnippet.isEmpty && mtype == "user" {
+                if let text = m["content"] as? String, let clean = Self.extractCleanCodexPrompt(text) {
+                    firstSnippet = clean
+                } else if let parts = m["content"] as? [[String: Any]] {
+                    for part in parts {
+                        if let txt = part["text"] as? String, let clean = Self.extractCleanCodexPrompt(txt) {
+                            firstSnippet = clean
+                            break
+                        }
+                    }
+                }
+            }
+
+            guard let tok = m["tokens"] as? [String: Any] else { continue }
+            let rawIn = max(0, (tok["input"] as? NSNumber)?.int64Value ?? 0)
+            let cached = max(0, (tok["cached"] as? NSNumber)?.int64Value ?? 0)
+            let toolTok = max(0, (tok["tool"] as? NSNumber)?.int64Value ?? 0)
+            let candOut = max(0, (tok["output"] as? NSNumber)?.int64Value ?? 0)
+            let thoughts = max(0, (tok["thoughts"] as? NSNumber)?.int64Value ?? 0)
+
+            let promptTotal = rawIn + toolTok
+            let cRead = min(promptTotal, cached)
+            let uncachedIn = max(0, promptTotal - cRead)
+            let billedOut = candOut + thoughts
+            if uncachedIn + cRead + billedOut <= 0 { continue }
+
+            let evDate = parseISODate(m["timestamp"], fallback: fallbackSessionDate)
+            let model = (m["model"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (defaultModel.isEmpty ? "gemini-2.5-pro" : defaultModel)
+            defaultModel = model
+            events.append(UsageEvent(
+                timestamp: evDate,
+                model: model,
+                uncachedInput: uncachedIn,
+                cacheRead: cRead,
+                cacheWrite: 0,
+                output: billedOut,
+                reasoning: thoughts,
+                contextSize: uncachedIn + cRead + billedOut
+            ))
+        }
+
+        return ParsedSessionFile(
+            provider: "gemini-cli",
+            sourceTag: isSub ? "gemini-cli-subagent" : "gemini-cli",
+            sessionId: sessionId,
+            filePath: path,
+            fileMtime: mtime,
+            cwd: projectRoot,
+            gitBranch: "",
+            firstUserSnippet: firstSnippet,
+            defaultModel: defaultModel,
+            contextWindow: 1_048_576,
+            rateLimit: nil,
+            quotaSamples: [],
+            events: events
+        )
     }
 
     // MARK: Read-Only SQLite Metadata Readers
 
-    private func loadCodexSQLiteMeta(homes: [String]) -> [String: CodexThreadMeta] {
-        var result: [String: CodexThreadMeta] = [:]
+    private func loadCodexSQLiteMeta(homes: [String], force: Bool = false) -> (meta: [String: CodexThreadMeta], changed: Bool) {
         let fm = FileManager.default
+        var dbPaths: [String] = []
+        var sigs: [String] = []
         for home in homes {
             guard let items = try? fm.contentsOfDirectory(atPath: home) else { continue }
-            let stateDBs = items.filter { $0.hasPrefix("state_") && $0.hasSuffix(".sqlite") }.sorted()
-            for dbName in stateDBs {
+            for dbName in items.filter({ $0.hasPrefix("state_") && $0.hasSuffix(".sqlite") }).sorted() {
                 let dbPath = (home as NSString).appendingPathComponent(dbName)
-                var db: OpaquePointer?
-                if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db = db {
-                    sqlite3_busy_timeout(db, 1000)
-                    let sql = "SELECT id, title, cwd, git_branch, model FROM threads;"
-                    var stmt: OpaquePointer?
-                    if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt {
-                        while sqlite3_step(stmt) == SQLITE_ROW {
-                            let tid = Self.colString(stmt, 0)
-                            if tid.isEmpty { continue }
-                            result[tid] = CodexThreadMeta(
-                                title: Self.colString(stmt, 1),
-                                cwd: Self.colString(stmt, 2),
-                                gitBranch: Self.colString(stmt, 3),
-                                model: Self.colString(stmt, 4)
-                            )
-                        }
-                        sqlite3_finalize(stmt)
-                    }
-                    sqlite3_close(db)
-                } else if let db = db {
-                    sqlite3_close(db)
-                }
+                dbPaths.append(dbPath)
+                sigs.append(Self.sqliteFileSignature(dbPath))
             }
         }
-        return result
+        if !force && sigs == cachedCodexMetaSig {
+            return (cachedCodexMeta, false)
+        }
+        var result: [String: CodexThreadMeta] = [:]
+        for dbPath in dbPaths {
+            var db: OpaquePointer?
+            if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db = db {
+                sqlite3_busy_timeout(db, 1000)
+                let sql = "SELECT id, title, cwd, git_branch, model FROM threads;"
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt {
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let tid = Self.colString(stmt, 0)
+                        if tid.isEmpty { continue }
+                        result[tid] = CodexThreadMeta(
+                            title: Self.colString(stmt, 1),
+                            cwd: Self.colString(stmt, 2),
+                            gitBranch: Self.colString(stmt, 3),
+                            model: Self.colString(stmt, 4)
+                        )
+                    }
+                    sqlite3_finalize(stmt)
+                }
+                sqlite3_close(db)
+            } else if let db = db {
+                sqlite3_close(db)
+            }
+        }
+        cachedCodexMetaSig = sigs
+        cachedCodexMeta = result
+        return (result, true)
     }
 
-    private func loadAgySQLiteMeta(homes: [(path: String, tag: String)]) -> [String: AgyConvMeta] {
+    private func loadAgySQLiteMeta(homes: [(path: String, tag: String)], force: Bool = false) -> (meta: [String: AgyConvMeta], changed: Bool) {
+        var sigs: [String] = []
+        for (home, _) in homes {
+            let dbPath = (home as NSString).appendingPathComponent("conversation_summaries.db")
+            sigs.append(Self.sqliteFileSignature(dbPath))
+        }
+        if !force && sigs == cachedAgyMetaSig {
+            return (cachedAgyMeta, false)
+        }
         var result: [String: AgyConvMeta] = [:]
         for (home, defaultTag) in homes {
             let dbPath = (home as NSString).appendingPathComponent("conversation_summaries.db")
-            if !FileManager.default.fileExists(atPath: dbPath) { continue }
+            if Self.fastStat(dbPath) == nil { continue }
             var db: OpaquePointer?
             if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db = db {
                 sqlite3_busy_timeout(db, 1000)
@@ -726,7 +1173,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 sqlite3_close(db)
             }
         }
-        return result
+        cachedAgyMetaSig = sigs
+        cachedAgyMeta = result
+        return (result, true)
     }
 
     private static func colString(_ stmt: OpaquePointer, _ idx: Int32) -> String {
@@ -742,6 +1191,18 @@ final class UsageCollectorEngine: @unchecked Sendable {
         return (NSHomeDirectory() as NSString).appendingPathComponent(".codex")
     }
 
+    static var claudeHome: String {
+        let env = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"] ?? ""
+        if !env.isEmpty { return (env as NSString).expandingTildeInPath }
+        return (NSHomeDirectory() as NSString).appendingPathComponent(".claude")
+    }
+
+    static var geminiHome: String {
+        let env = ProcessInfo.processInfo.environment["GEMINI_CLI_HOME"] ?? ""
+        if !env.isEmpty { return (env as NSString).expandingTildeInPath }
+        return (NSHomeDirectory() as NSString).appendingPathComponent(".gemini")
+    }
+
     func scan(forceReloadAll: Bool = false) -> ScanResult {
         let t0 = CFAbsoluteTimeGetCurrent()
         if diskCache == nil { diskCache = SessionCache() }
@@ -749,18 +1210,26 @@ final class UsageCollectorEngine: @unchecked Sendable {
             if !forceReloadAll { fileCache = diskCache?.load() ?? [:] }
             hasLoadedCache = true
         }
-        pricing.reload()
+        let pricingChanged = forceReloadAll ? { pricing.reload(); return true }() : pricing.reloadIfNeeded()
 
-        let fm = FileManager.default
         let home = NSHomeDirectory()
         let codexHome = Self.codexHome
         let ducxHome = (home as NSString).appendingPathComponent(".ducxMax")
+        let activeFlags = (partner: monitorPartnerQuota, claude: monitorClaudeCode, gemini: monitorGeminiCLI)
+
+        enum SourceKind {
+            case codex
+            case antigravity
+            case claude
+            case geminiCLI(projectRoot: String)
+        }
 
         struct Candidate {
             let path: String
             let tag: String
-            let isCodex: Bool
+            let kind: SourceKind
             let mtime: Date
+            let mtimeSec: TimeInterval
             let size: UInt64
             let number: UInt64?
         }
@@ -774,11 +1243,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
         ]
         for (dir, tag) in codexRoots {
             for fp in findJsonlFiles(in: dir) {
-                guard let attrs = try? fm.attributesOfItem(atPath: fp),
-                      let mtime = attrs[.modificationDate] as? Date,
-                      let size = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
-                candidates.append(Candidate(path: fp, tag: tag, isCodex: true, mtime: mtime, size: size,
-                                            number: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value))
+                guard let st = Self.fastStat(fp), st.isRegular else { continue }
+                candidates.append(Candidate(path: fp, tag: tag, kind: .codex, mtime: st.mtime,
+                                            mtimeSec: st.mtimeSec, size: st.size, number: st.inode))
             }
         }
         let agyHomes: [(path: String, tag: String)] = [
@@ -787,22 +1254,42 @@ final class UsageCollectorEngine: @unchecked Sendable {
         ]
         for (dir, tag) in agyHomes {
             for fp in findAgyTranscripts(in: dir) {
-                guard let attrs = try? fm.attributesOfItem(atPath: fp),
-                      let mtime = attrs[.modificationDate] as? Date,
-                      let size = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
-                candidates.append(Candidate(path: fp, tag: tag, isCodex: false, mtime: mtime, size: size,
-                                            number: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value))
+                guard let st = Self.fastStat(fp), st.isRegular else { continue }
+                candidates.append(Candidate(path: fp, tag: tag, kind: .antigravity, mtime: st.mtime,
+                                            mtimeSec: st.mtimeSec, size: st.size, number: st.inode))
+            }
+        }
+        if activeFlags.claude {
+            let claudeProjectsDir = (Self.claudeHome as NSString).appendingPathComponent("projects")
+            for fp in findJsonlFiles(in: claudeProjectsDir) {
+                guard let st = Self.fastStat(fp), st.isRegular else { continue }
+                candidates.append(Candidate(path: fp, tag: "claude-code", kind: .claude, mtime: st.mtime,
+                                            mtimeSec: st.mtimeSec, size: st.size, number: st.inode))
+            }
+        }
+        if activeFlags.gemini {
+            for item in findGeminiCLIChats(in: Self.geminiHome) {
+                guard let st = Self.fastStat(item.path), st.isRegular else { continue }
+                candidates.append(Candidate(path: item.path, tag: "gemini-cli",
+                                            kind: .geminiCLI(projectRoot: item.projectRoot),
+                                            mtime: st.mtime, mtimeSec: st.mtimeSec,
+                                            size: st.size, number: st.inode))
             }
         }
 
         var stats = ScanStatistics()
         var nextCache: [String: FileCacheRecord] = [:]
+        nextCache.reserveCapacity(candidates.count)
         var stale: [Candidate] = []
         for c in candidates {
             if !forceReloadAll, let hit = fileCache[c.path], hit.fileNumber == c.number,
-               hit.mtimeInterval == c.mtime.timeIntervalSince1970, hit.fileSize == c.size {
-                nextCache[c.path] = hit
-                stats.cached += 1
+               abs(hit.mtimeInterval - c.mtimeSec) < 1e-6, hit.fileSize == c.size {
+                if case .geminiCLI(let root) = c.kind, hit.parsed.cwd != root, !root.isEmpty {
+                    stale.append(c)
+                } else {
+                    nextCache[c.path] = hit
+                    stats.cached += 1
+                }
             } else {
                 stale.append(c)
             }
@@ -824,16 +1311,31 @@ final class UsageCollectorEngine: @unchecked Sendable {
             }
             let parsed: ParsedSessionFile
             var checkpoint: CodexCheckpoint?
+            var agyCheckpoint: AgyCheckpoint?
+            var claudeCheckpoint: ClaudeCheckpoint?
             var resumed = false
-            if c.isCodex {
+            let reusablePrev = (!forceReloadAll && old?.fileNumber == c.number) ? old : nil
+            switch c.kind {
+            case .codex:
                 (parsed, checkpoint, resumed) = self.parseCodexFile(
                     path: c.path, sourceTag: c.tag, mtime: c.mtime, data: data,
-                    previous: !forceReloadAll && old?.fileNumber == c.number ? old : nil)
-            } else {
-                parsed = self.parseAgyFile(path: c.path, sourceTag: c.tag, mtime: c.mtime, data: data)
+                    previous: reusablePrev)
+            case .antigravity:
+                (parsed, agyCheckpoint, resumed) = self.parseAgyFile(
+                    path: c.path, sourceTag: c.tag, mtime: c.mtime, data: data,
+                    previous: reusablePrev)
+            case .claude:
+                (parsed, claudeCheckpoint, resumed) = self.parseClaudeFile(
+                    path: c.path, mtime: c.mtime, data: data,
+                    previous: reusablePrev)
+            case .geminiCLI(let projectRoot):
+                parsed = self.parseGeminiCLIFile(
+                    path: c.path, projectRoot: projectRoot, mtime: c.mtime, data: data)
             }
-            let record = FileCacheRecord(mtimeInterval: c.mtime.timeIntervalSince1970, fileSize: c.size,
-                                         fileNumber: c.number, parsed: parsed, checkpoint: checkpoint)
+            let record = FileCacheRecord(mtimeInterval: c.mtimeSec, fileSize: c.size,
+                                         fileNumber: c.number, parsed: parsed,
+                                         checkpoint: checkpoint, agyCheckpoint: agyCheckpoint,
+                                         claudeCheckpoint: claudeCheckpoint)
             lock.lock()
             nextCache[c.path] = record
             dirty[c.path] = record
@@ -841,16 +1343,6 @@ final class UsageCollectorEngine: @unchecked Sendable {
             lock.unlock()
         }
 
-        var codexByUid: [String: ParsedSessionFile] = [:]
-        var agyByUid: [String: ParsedSessionFile] = [:]
-        for c in candidates {
-            guard let parsed = nextCache[c.path]?.parsed else { continue }
-            let prior = c.isCodex ? codexByUid[parsed.sessionId] : agyByUid[parsed.sessionId]
-            if let prior, prior.events.count > parsed.events.count ||
-                (prior.events.count == parsed.events.count && prior.fileMtime >= parsed.fileMtime) { continue }
-            if c.isCodex { codexByUid[parsed.sessionId] = parsed }
-            else { agyByUid[parsed.sessionId] = parsed }
-        }
         let removed = Set(fileCache.keys).subtracting(nextCache.keys)
         let replace = forceReloadAll || retryCacheWrite
         if replace || !dirty.isEmpty || !removed.isEmpty {
@@ -859,45 +1351,145 @@ final class UsageCollectorEngine: @unchecked Sendable {
         stats.diskWriteFailed = retryCacheWrite
         fileCache = nextCache
 
-        let codexMeta = loadCodexSQLiteMeta(homes: [codexHome, ducxHome])
-        let agyMeta = loadAgySQLiteMeta(homes: agyHomes)
+        let (codexMeta, codexMetaChanged) = loadCodexSQLiteMeta(homes: [codexHome, ducxHome], force: forceReloadAll)
+        let (agyMeta, agyMetaChanged) = loadAgySQLiteMeta(homes: agyHomes, force: forceReloadAll)
+        let flagsChanged = cachedSessionState.map { $0.flags != activeFlags } ?? true
+        let sessionsNeedRebuild = forceReloadAll || !dirty.isEmpty || !removed.isEmpty || stats.unreadable > 0
+            || codexMetaChanged || agyMetaChanged || flagsChanged || cachedSessionState == nil
 
-        var enriched: [EnrichedSession] = []
+        let enriched: [EnrichedSession]
+        let codexFiles: [ParsedSessionFile]
+        let agyFiles: [ParsedSessionFile]
         var latestRL: RateLimitSnapshot?
 
-        for (sid, s) in codexByUid {
-            if let rl = s.rateLimit, latestRL == nil || rl.observedAt >= latestRL!.observedAt {
-                latestRL = rl
+        if !sessionsNeedRebuild, let state = cachedSessionState {
+            enriched = state.enriched
+            codexFiles = state.codexFiles
+            agyFiles = state.agyFiles
+            latestRL = state.latestLogRL
+        } else {
+            var codexByUid: [String: ParsedSessionFile] = [:]
+            var agyByUid: [String: ParsedSessionFile] = [:]
+            var claudeByUid: [String: ParsedSessionFile] = [:]
+            var geminiByUid: [String: ParsedSessionFile] = [:]
+
+            func insertBest(_ map: inout [String: ParsedSessionFile], _ parsed: ParsedSessionFile) {
+                if let prior = map[parsed.sessionId],
+                   prior.events.count > parsed.events.count ||
+                    (prior.events.count == parsed.events.count && prior.fileMtime >= parsed.fileMtime) {
+                    return
+                }
+                map[parsed.sessionId] = parsed
             }
-            let m = codexMeta[sid]
-            let cwd = !s.cwd.isEmpty ? s.cwd : (m?.cwd ?? "")
-            let (pShort, pFull) = Self.normalizeProject(cwd)
-            var rawTitle = Self.cleanTitle(m?.title ?? "")
-            if rawTitle.isEmpty { rawTitle = Self.cleanTitle(s.firstUserSnippet) }
-            let title = rawTitle.isEmpty ? "Codex · \(pShort)" : rawTitle
-            let br = !s.gitBranch.isEmpty ? s.gitBranch : (m?.gitBranch ?? "")
-            enriched.append(EnrichedSession(parsed: s, effectiveTag: s.sourceTag, title: title, project: pShort, projectPath: pFull, gitBranch: br, isSubagent: false))
-        }
-        for (sid, s) in agyByUid {
-            let m = agyMeta[sid]
-            let (pShort, pFull) = Self.normalizeProject(m?.workspaceUris ?? "")
-            let isCli = (m?.source.contains("CLI") == true) || s.sourceTag == "agy-cli"
-            let tag = isCli ? "agy-cli" : "agy-desktop"
-            var title = Self.cleanTitle(m?.title ?? "")
-            if title.isEmpty { title = Self.cleanTitle(s.firstUserSnippet) }
-            if title.isEmpty { title = isCli ? "Antigravity CLI 会话" : "Antigravity 会话" }
-            let isSub = !(m?.parentId ?? "").isEmpty || (m?.nestingDepth ?? 0) > 0
-            enriched.append(EnrichedSession(parsed: s, effectiveTag: tag, title: title, project: pShort, projectPath: pFull, gitBranch: "", isSubagent: isSub))
+
+            for c in candidates {
+                guard let parsed = nextCache[c.path]?.parsed else { continue }
+                switch c.kind {
+                case .codex: insertBest(&codexByUid, parsed)
+                case .antigravity: insertBest(&agyByUid, parsed)
+                case .claude: insertBest(&claudeByUid, parsed)
+                case .geminiCLI: insertBest(&geminiByUid, parsed)
+                }
+            }
+
+            var built: [EnrichedSession] = []
+            built.reserveCapacity(codexByUid.count + agyByUid.count + claudeByUid.count + geminiByUid.count)
+            var logRL: RateLimitSnapshot?
+
+            for (sid, s) in codexByUid {
+                if let rl = s.rateLimit, logRL == nil || rl.observedAt >= logRL!.observedAt {
+                    logRL = rl
+                }
+                let m = codexMeta[sid]
+                let cwd = !s.cwd.isEmpty ? s.cwd : (m?.cwd ?? "")
+                let (pShort, pFull) = Self.normalizeProject(cwd)
+                var rawTitle = Self.cleanTitle(m?.title ?? "")
+                if rawTitle.isEmpty { rawTitle = Self.cleanTitle(s.firstUserSnippet) }
+                let title = rawTitle.isEmpty ? "Codex · \(pShort)" : rawTitle
+                let br = !s.gitBranch.isEmpty ? s.gitBranch : (m?.gitBranch ?? "")
+                built.append(EnrichedSession(parsed: s, effectiveTag: s.sourceTag, title: title, project: pShort, projectPath: pFull, gitBranch: br, isSubagent: false))
+            }
+            for (sid, s) in agyByUid {
+                let m = agyMeta[sid]
+                let (pShort, pFull) = Self.normalizeProject(m?.workspaceUris ?? "")
+                let isCli = (m?.source.contains("CLI") == true) || s.sourceTag == "agy-cli"
+                let tag = isCli ? "agy-cli" : "agy-desktop"
+                var title = Self.cleanTitle(m?.title ?? "")
+                if title.isEmpty { title = Self.cleanTitle(s.firstUserSnippet) }
+                if title.isEmpty { title = isCli ? "Antigravity CLI 会话" : "Antigravity 会话" }
+                let isSub = !(m?.parentId ?? "").isEmpty || (m?.nestingDepth ?? 0) > 0
+                built.append(EnrichedSession(parsed: s, effectiveTag: tag, title: title, project: pShort, projectPath: pFull, gitBranch: "", isSubagent: isSub))
+            }
+            for (_, s) in claudeByUid where !s.events.isEmpty {
+                let (pShort, pFull) = Self.normalizeProject(s.cwd)
+                var title = Self.cleanTitle(s.firstUserSnippet)
+                if title.isEmpty { title = "Claude Code · \(pShort)" }
+                let isSub = s.sourceTag == "claude-subagent" || s.filePath.contains("/subagents/")
+                built.append(EnrichedSession(parsed: s, effectiveTag: s.sourceTag, title: title,
+                                             project: pShort, projectPath: pFull, gitBranch: s.gitBranch, isSubagent: isSub))
+            }
+            for (_, s) in geminiByUid where !s.events.isEmpty {
+                let (pShort, pFull) = Self.normalizeProject(s.cwd)
+                var title = Self.cleanTitle(s.firstUserSnippet)
+                if title.isEmpty { title = "Gemini CLI · \(pShort)" }
+                let isSub = s.sourceTag == "gemini-cli-subagent"
+                built.append(EnrichedSession(parsed: s, effectiveTag: s.sourceTag, title: title,
+                                             project: pShort, projectPath: pFull, gitBranch: "", isSubagent: isSub))
+            }
+
+            let cFiles = Array(codexByUid.values)
+            let aFiles = Array(agyByUid.values)
+            cachedSessionState = CachedSessionState(
+                enriched: built,
+                codexFiles: cFiles,
+                agyFiles: aFiles,
+                latestLogRL: logRL,
+                flags: activeFlags
+            )
+            enriched = built
+            codexFiles = cFiles
+            agyFiles = aFiles
+            latestRL = logRL
         }
 
         // Account polls can update the display and reset timer, but never become
         // local token events or precise samples for progress comparisons.
         latestRL = CodexQuotaCache.latest(log: latestRL, poll: CodexQuotaCache().load())
-        let quotaEst = computeQuotaEstimate(codexFiles: Array(codexByUid.values), latestRL: latestRL)
-        let (agyGeminiRL, agyPartnerRL, agyHistory) = fetchAndRecordAgyQuotas()
+        let (agyGeminiRL, agyPartnerRL, agyHistory, agyHistoryChanged) = fetchAndRecordAgyQuotas()
+
+        let now = Date()
+        let dayStart = Formatters.calendarUTC8.startOfDay(for: now)
+        if !forceReloadAll, !sessionsNeedRebuild, !pricingChanged, !agyHistoryChanged,
+           let reuse = cachedScanReuse,
+           reuse.includePartner == activeFlags.partner,
+           reuse.dayStart == dayStart,
+           (reuse.nextTransition.map { now < $0 } ?? true),
+           reuse.result.rateLimit == latestRL,
+           reuse.result.agyRateLimit == agyGeminiRL,
+           reuse.result.agyPartnerRateLimit == agyPartnerRL {
+            let fastResult = reuse.result
+            return ScanResult(
+                sessions: fastResult.sessions,
+                peerMetas: fastResult.peerMetas,
+                rateLimit: fastResult.rateLimit,
+                quotaEstimate: fastResult.quotaEstimate,
+                agyRateLimit: fastResult.agyRateLimit,
+                agyQuotaEstimate: fastResult.agyQuotaEstimate,
+                agyWeeklyQuotaEstimate: fastResult.agyWeeklyQuotaEstimate,
+                agyPartnerRateLimit: fastResult.agyPartnerRateLimit,
+                agyPartnerQuotaEstimate: fastResult.agyPartnerQuotaEstimate,
+                agyPartnerWeeklyEstimate: fastResult.agyPartnerWeeklyEstimate,
+                elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                quotaReadings: fastResult.quotaReadings,
+                statistics: stats,
+                dataRevision: fastResult.dataRevision
+            )
+        }
+
+        let quotaEst = computeQuotaEstimate(codexFiles: codexFiles, latestRL: latestRL)
         var geminiEvents: [UsageEvent] = [], partnerEvents: [UsageEvent] = []
         if agyGeminiRL != nil || agyPartnerRL != nil {
-            for file in agyByUid.values {
+            for file in agyFiles {
                 for event in file.events {
                     if Self.isAgyPartnerModel(event.model) {
                         if agyPartnerRL != nil { partnerEvents.append(event) }
@@ -925,7 +1517,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
             poolEvents: partnerEvents, window: agyPartnerRL?.secondary,
             bucketId: "3p-weekly", isPartnerPool: true, history: agyHistory
         )
-        return ScanResult(
+        currentDataRevision &+= 1
+        let result = ScanResult(
             sessions: enriched,
             rateLimit: latestRL,
             quotaEstimate: quotaEst,
@@ -942,22 +1535,59 @@ final class UsageCollectorEngine: @unchecked Sendable {
                                     period: period, plan: p.planType, timestamp: p.timestamp,
                                     reset: p.resetsAt, percent: p.usedPercent)
             },
-            statistics: stats
+            statistics: stats,
+            dataRevision: currentDataRevision
         )
+        var transitions: [Date] = []
+        for case let snap? in [latestRL, agyGeminiRL, agyPartnerRL] {
+            for case let win? in [snap.primary, snap.secondary] {
+                let obs = win.observedAt ?? snap.observedAt
+                let staleAt = obs.addingTimeInterval(ReadingAge.limit)
+                if staleAt > now { transitions.append(staleAt) }
+                if let r = win.resetsAt, r > now { transitions.append(r) }
+            }
+        }
+        cachedScanReuse = CachedScanReuse(
+            result: result,
+            scanAt: now,
+            dayStart: dayStart,
+            nextTransition: transitions.min(),
+            includePartner: activeFlags.partner
+        )
+        return result
     }
 
     // MARK: Antigravity Dual-Pool (Gemini Native + Claude/GPT) × (5h + Weekly) Live Quota
 
     private let historyLock = NSLock()
+    private var cachedAgyHistory: [PersistedAgyBucketPoint]?
+    private var cachedAgyHistoryStat: (inode: UInt64, mtimeSec: TimeInterval, size: UInt64)?
 
-    private func loadAgyQuotaHistory() -> [PersistedAgyBucketPoint] {
-        historyLock.lock()
-        defer { historyLock.unlock() }
+    private func loadAgyQuotaHistoryLocked() -> [PersistedAgyBucketPoint] {
+        let path = Self.agyQuotaHistoryURL.path
+        guard let st = Self.fastStat(path), st.isRegular else {
+            cachedAgyHistory = nil
+            cachedAgyHistoryStat = nil
+            return []
+        }
+        let key = (inode: st.inode, mtimeSec: st.mtimeSec, size: st.size)
+        if let hit = cachedAgyHistory, let prev = cachedAgyHistoryStat,
+           prev.inode == key.inode, abs(prev.mtimeSec - key.mtimeSec) < 1e-6, prev.size == key.size {
+            return hit
+        }
         guard let data = try? Data(contentsOf: Self.agyQuotaHistoryURL),
               let decoded = try? JSONDecoder().decode([PersistedAgyBucketPoint].self, from: data) else {
             return []
         }
+        cachedAgyHistory = decoded
+        cachedAgyHistoryStat = key
         return decoded
+    }
+
+    private func loadAgyQuotaHistory() -> [PersistedAgyBucketPoint] {
+        historyLock.lock()
+        defer { historyLock.unlock() }
+        return loadAgyQuotaHistoryLocked()
     }
 
     private static func compactAgyHistory(_ pts: [PersistedAgyBucketPoint]) -> [PersistedAgyBucketPoint] {
@@ -993,15 +1623,11 @@ final class UsageCollectorEngine: @unchecked Sendable {
     private func recordAgySnapshotsIntoHistory(
         gemini: RateLimitSnapshot?,
         partner: RateLimitSnapshot?
-    ) -> [PersistedAgyBucketPoint] {
+    ) -> (history: [PersistedAgyBucketPoint], changed: Bool) {
         historyLock.lock()
         defer { historyLock.unlock() }
 
-        var rawHistory: [PersistedAgyBucketPoint] = []
-        if let data = try? Data(contentsOf: Self.agyQuotaHistoryURL),
-           let decoded = try? JSONDecoder().decode([PersistedAgyBucketPoint].self, from: data) {
-            rawHistory = decoded
-        }
+        let rawHistory = loadAgyQuotaHistoryLocked()
         let preCount = rawHistory.count
         var history = Self.compactAgyHistory(rawHistory)
         var changed = (history.count != preCount)
@@ -1044,22 +1670,30 @@ final class UsageCollectorEngine: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: Self.agyQuotaHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let encoded = try? JSONEncoder().encode(history) {
                 try? encoded.write(to: Self.agyQuotaHistoryURL, options: .atomic)
+                if let st = Self.fastStat(Self.agyQuotaHistoryURL.path) {
+                    cachedAgyHistory = history
+                    cachedAgyHistoryStat = (st.inode, st.mtimeSec, st.size)
+                } else {
+                    cachedAgyHistory = history
+                    cachedAgyHistoryStat = nil
+                }
             }
         }
-        return history
+        return (history, changed)
     }
 
-    private func fetchAndRecordAgyQuotas() -> (RateLimitSnapshot?, RateLimitSnapshot?, [PersistedAgyBucketPoint]) {
+    private func fetchAndRecordAgyQuotas() -> (RateLimitSnapshot?, RateLimitSnapshot?, [PersistedAgyBucketPoint], Bool) {
         let live = queryLocalAgyDaemonQuotas()
         let includePartner = monitorPartnerQuota
         let partner = includePartner ? live.partner : nil
         let hasLiveData = live.gemini != nil || partner != nil
-        let stored = hasLiveData
+        let recorded = hasLiveData
             ? recordAgySnapshotsIntoHistory(gemini: live.gemini, partner: partner)
-            : loadAgyQuotaHistory()
+            : (history: loadAgyQuotaHistory(), changed: false)
+        let stored = recorded.history
         // Filter only the in-memory view. Keep old observations on disk for re-enabling.
         let history = includePartner ? stored : stored.filter { !$0.bucketId.hasPrefix("3p-") }
-        if hasLiveData { return (live.gemini, partner, history) }
+        if hasLiveData { return (live.gemini, partner, history, recorded.changed) }
 
         // Fallback to last persisted buckets if Antigravity desktop client is currently closed
         func reconstruct(pId: String, sId: String, limitName: String) -> RateLimitSnapshot? {
@@ -1076,7 +1710,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         }
         let gSnap = reconstruct(pId: "gemini-5h", sId: "gemini-weekly", limitName: "Gemini Models")
         let pSnap = reconstruct(pId: "3p-5h", sId: "3p-weekly", limitName: "Claude and GPT models")
-        return (gSnap, pSnap, history)
+        return (gSnap, pSnap, history, false)
     }
 
     /// Background non-blocking refresh via `agy usage --json` (updates both daemon cache and persisted history).
@@ -1095,8 +1729,12 @@ final class UsageCollectorEngine: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath: agyBin)
         proc.arguments = ["usage", "--json"]
         let outPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = outPipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
+
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
 
         do {
             try proc.run()
@@ -1104,18 +1742,27 @@ final class UsageCollectorEngine: @unchecked Sendable {
             return false
         }
 
-        let deadline = Date().addingTimeInterval(6.0)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
+        var collected = Data()
+        let readDone = DispatchSemaphore(value: 0)
+        let reader = outPipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            collected = reader.readDataToEndOfFile()
+            readDone.signal()
         }
-        if proc.isRunning {
-            proc.terminate()
+
+        if exited.wait(timeout: .now() + 6.0) == .timedOut {
+            if proc.isRunning { proc.terminate() }
+            if exited.wait(timeout: .now() + 0.5) == .timedOut, proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            try? reader.close()
+            _ = readDone.wait(timeout: .now() + 0.5)
             return false
         }
+        _ = readDone.wait(timeout: .now() + 1.0)
         guard proc.terminationStatus == 0 else { return false }
 
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let root = try? JSONSerialization.jsonObject(with: collected) as? [String: Any],
               let cmd = root["command"] as? [String: Any],
               let cmdData = cmd["data"] as? [String: Any],
               let groups = cmdData["groups"] as? [[String: Any]] else {
@@ -1271,21 +1918,41 @@ final class UsageCollectorEngine: @unchecked Sendable {
                     continue
                 }
             }
-
+            let pid = (info["pid"] as? NSNumber)?.int32Value ?? 0
             let now = Date()
-            let statusRoot = postDaemonRPC(port: port, csrf: csrf, method: "GetUserStatus")
-            let us = statusRoot?["userStatus"] as? [String: Any]
-            let planName = us.map(Self.normalizeAgyPlanName) ?? "Pro"
+            let cachedPlan: String? = preferenceLock.withLock {
+                if let c = cachedDaemonPlan, c.pid == pid, c.port == port, now.timeIntervalSince(c.fetchedAt) < 600 {
+                    return c.plan
+                }
+                return nil
+            }
 
             // Authoritative 4-bucket endpoint: RetrieveUserQuotaSummary (Gemini 5h/weekly + Claude&GPT 5h/weekly)
             if let summaryRoot = postDaemonRPC(port: port, csrf: csrf, method: "RetrieveUserQuotaSummary") {
                 let inner = (summaryRoot["response"] as? [String: Any]) ?? summaryRoot
                 if let groups = inner["groups"] as? [[String: Any]], !groups.isEmpty {
+                    let planName: String
+                    if let cachedPlan {
+                        planName = cachedPlan
+                    } else {
+                        let statusRoot = postDaemonRPC(port: port, csrf: csrf, method: "GetUserStatus")
+                        let us = statusRoot?["userStatus"] as? [String: Any]
+                        planName = us.map(Self.normalizeAgyPlanName) ?? "Pro"
+                        preferenceLock.withLock { cachedDaemonPlan = (pid, port, planName, now) }
+                    }
                     let parsed = parseAgyQuotaGroups(groups, planType: planName, now: now)
                     if parsed.gemini != nil || parsed.partner != nil {
+                        preferenceLock.withLock { lastDaemonSuccessDate = now }
                         return parsed
                     }
                 }
+            }
+
+            let statusRoot = postDaemonRPC(port: port, csrf: csrf, method: "GetUserStatus")
+            let us = statusRoot?["userStatus"] as? [String: Any]
+            let planName = us.map(Self.normalizeAgyPlanName) ?? "Pro"
+            if us != nil {
+                preferenceLock.withLock { cachedDaemonPlan = (pid, port, planName, now) }
             }
 
             // Legacy fallback if RetrieveUserQuotaSummary is absent on an older daemon
@@ -1328,6 +1995,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
                     secondary: nil
                 ) : nil
                 if gSnap != nil || pSnap != nil {
+                    preferenceLock.withLock { lastDaemonSuccessDate = now }
                     return (gSnap, pSnap)
                 }
             }
@@ -1722,6 +2390,8 @@ final class UsageCollectorEngine: @unchecked Sendable {
             }
 
             for var ps in GistSyncService.toEnrichedSessions(peer: peer) {
+                if ps.parsed.provider == "claude" && !monitorClaudeCode { continue }
+                if ps.parsed.provider == "gemini-cli" && !monitorGeminiCLI { continue }
                 ps.deviceName = effectivePeerName
                 let key = "\(ps.parsed.provider):\(ps.parsed.sessionId)"
                 if let existing = byKey[key] {
@@ -1849,6 +2519,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         }) else {
             return []
         }
+        var prevContext: Int64 = 0
         return item.parsed.events.enumerated().map { idx, ev in
             let c = pricing.estimate(
                 model: ev.model,
@@ -1857,17 +2528,36 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 cacheWrite: ev.cacheWrite,
                 output: ev.output
             ).cost
+            let delta = idx == 0 ? ev.contextSize : (ev.contextSize - prevContext)
+            prevContext = ev.contextSize
             return SessionStepPoint(
                 step: idx + 1,
                 timestamp: ev.timestamp,
                 model: ev.model,
                 contextTokens: ev.contextSize,
+                contextDelta: delta,
                 uncachedInput: ev.uncachedInput,
                 cacheRead: ev.cacheRead,
+                cacheWrite: ev.cacheWrite,
                 output: ev.output,
+                reasoning: ev.reasoning,
+                speed: ev.speed,
                 costUSD: c
             )
         }
+    }
+
+    func sessionSpeedTotals(for sessionId: String, in scanResult: ScanResult, plan: String) -> SpeedTotals? {
+        guard let item = scanResult.sessions.first(where: {
+            $0.parsed.provider == "codex" && $0.parsed.sessionId == sessionId
+        }) else {
+            return nil
+        }
+        var totals = SpeedTotals()
+        for ev in item.parsed.events {
+            totals.add(ev, plan: plan)
+        }
+        return totals.calls > 0 ? totals : nil
     }
 
     func aggregate(
@@ -1876,6 +2566,7 @@ final class UsageCollectorEngine: @unchecked Sendable {
         providerFilter: ProviderFilter,
         deviceFilter: String = "all",
         projectFilter: String? = nil,
+        branchFilter: String? = nil,
         dayFilter: Date? = nil,
         hourFilter: Int? = nil,
         modelFilter: String? = nil,
@@ -1894,15 +2585,15 @@ final class UsageCollectorEngine: @unchecked Sendable {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         var summary = UsageBucket(), todayB = UsageBucket(), d7 = UsageBucket(), d30 = UsageBucket()
-        var codexB = UsageBucket(), agyB = UsageBucket()
-        var codexSessions = 0, agySessions = 0
+        var codexB = UsageBucket(), agyB = UsageBucket(), claudeB = UsageBucket(), geminiCLIB = UsageBucket()
+        var codexSessions = 0, agySessions = 0, claudeSessions = 0, geminiCLISessions = 0
         var byDay: [Date: DailyPoint] = [:]
         var hourly = (0..<24).map { HourBin(hour: $0) }
         var todayHourly = (0..<24).map { HourBin(hour: $0) }
         var byModel: [String: (prov: String, model: String, bucket: UsageBucket)] = [:]
         var byTodayModel: [String: (prov: String, model: String, bucket: UsageBucket)] = [:]
-        var byProject: [String: (path: String, provs: Set<String>, sessions: Int, codex: Int64, bucket: UsageBucket)] = [:]
-        var byTodayProject: [String: (path: String, provs: Set<String>, sessions: Set<String>, codex: Int64, bucket: UsageBucket)] = [:]
+        var byProject: [String: (path: String, provs: Set<String>, sessions: Int, codex: Int64, provTok: [String: Int64], bucket: UsageBucket)] = [:]
+        var byTodayProject: [String: (path: String, provs: Set<String>, sessions: Set<String>, codex: Int64, provTok: [String: Int64], bucket: UsageBucket)] = [:]
         var byDevice: [String: (name: String, rawName: String, platform: String, isLocal: Bool, sessions: Int, tokens: Int64, lastUpd: Date, syncedAt: Date)] = [:]
         for pm in scanResult.peerMetas {
             byDevice[pm.deviceId] = (pm.deviceName, pm.rawDeviceName, pm.platform, false, 0, 0, pm.exportedAt, pm.exportedAt)
@@ -1914,6 +2605,24 @@ final class UsageCollectorEngine: @unchecked Sendable {
         let oldestNeeded = windowCutoff.map { min($0, d30Cutoff) }
         var rates: [String: ModelRate] = [:]
 
+        func addProviderTokens(_ prov: String, _ amount: Int64, to bin: inout HourBin) {
+            switch prov {
+            case "codex": bin.codexTokens += amount
+            case "claude": bin.claudeTokens += amount
+            case "gemini-cli": bin.geminiCLITokens += amount
+            default: bin.agyTokens += amount
+            }
+        }
+
+        func addProviderTokens(_ prov: String, _ amount: Int64, to dp: inout DailyPoint) {
+            switch prov {
+            case "codex": dp.codexTokens += amount
+            case "claude": dp.claudeTokens += amount
+            case "gemini-cli": dp.geminiCLITokens += amount
+            default: dp.agyTokens += amount
+            }
+        }
+
         for item in scanResult.sessions {
             let prov = item.parsed.provider
             if !q.isEmpty {
@@ -1921,6 +2630,12 @@ final class UsageCollectorEngine: @unchecked Sendable {
                     || item.projectPath.lowercased().contains(q)
                     || item.title.lowercased().contains(q)
                     || item.deviceName.lowercased().contains(q)
+                    || item.gitBranch.lowercased().contains(q)
+                    || item.parsed.sessionId.lowercased().contains(q)
+                    || item.effectiveTag.lowercased().contains(q)
+                    || prov.lowercased().contains(q)
+                    || item.parsed.defaultModel.lowercased().contains(q)
+                    || item.parsed.events.contains(where: { $0.model.lowercased().contains(q) })
                 if !hit { continue }
             }
             if item.parsed.events.isEmpty { continue }
@@ -1948,7 +2663,12 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
             // Count sessions per provider within the active time window, search & deviceFilter (ignoring providerFilter so sidebar source counts stay stable)
             if hasEventInWindow {
-                if prov == "codex" { codexSessions += 1 } else { agySessions += 1 }
+                switch prov {
+                case "codex": codexSessions += 1
+                case "claude": claudeSessions += 1
+                case "gemini-cli": geminiCLISessions += 1
+                default: agySessions += 1
+                }
             }
 
             if providerFilter != .all && prov != providerFilter.rawValue { continue }
@@ -1979,18 +2699,19 @@ final class UsageCollectorEngine: @unchecked Sendable {
                 if day == todayStart {
                     todayB.add(ev, cost: cost, savings: savings)
                     todayHourly[hr].bucket.add(ev, cost: cost, savings: savings)
-                    if prov == "codex" { todayHourly[hr].codexTokens += ev.totalTokens } else { todayHourly[hr].agyTokens += ev.totalTokens }
+                    addProviderTokens(prov, ev.totalTokens, to: &todayHourly[hr])
 
                     let tmk = "\(prov)|\(ev.model)"
                     var tme = byTodayModel[tmk] ?? (prov, ev.model, UsageBucket())
                     tme.bucket.add(ev, cost: cost, savings: savings)
                     byTodayModel[tmk] = tme
 
-                    var tpe = byTodayProject[item.project] ?? (item.projectPath, [], [], 0, UsageBucket())
+                    var tpe = byTodayProject[item.project] ?? (item.projectPath, [], [], 0, [:], UsageBucket())
                     if tpe.path.isEmpty { tpe.path = item.projectPath }
                     tpe.provs.insert(prov)
                     tpe.sessions.insert("\(prov):\(item.parsed.sessionId)")
                     if prov == "codex" { tpe.codex += ev.totalTokens }
+                    tpe.provTok[prov, default: 0] += ev.totalTokens
                     tpe.bucket.add(ev, cost: cost, savings: savings)
                     byTodayProject[item.project] = tpe
                 }
@@ -2000,25 +2721,31 @@ final class UsageCollectorEngine: @unchecked Sendable {
 
                 if firstDataDay == nil || day < firstDataDay! { firstDataDay = day }
                 summary.add(ev, cost: cost, savings: savings)
-                if prov == "codex" { codexB.add(ev, cost: cost, savings: savings) } else { agyB.add(ev, cost: cost, savings: savings) }
+                switch prov {
+                case "codex": codexB.add(ev, cost: cost, savings: savings)
+                case "claude": claudeB.add(ev, cost: cost, savings: savings)
+                case "gemini-cli": geminiCLIB.add(ev, cost: cost, savings: savings)
+                default: agyB.add(ev, cost: cost, savings: savings)
+                }
 
                 var dp = byDay[day] ?? DailyPoint(date: day, dateString: Formatters.dayFormatter.string(from: day))
                 dp.bucket.add(ev, cost: cost, savings: savings)
-                if prov == "codex" { dp.codexTokens += ev.totalTokens } else { dp.agyTokens += ev.totalTokens }
+                addProviderTokens(prov, ev.totalTokens, to: &dp)
                 byDay[day] = dp
 
                 hourly[hr].bucket.add(ev, cost: cost, savings: savings)
-                if prov == "codex" { hourly[hr].codexTokens += ev.totalTokens } else { hourly[hr].agyTokens += ev.totalTokens }
+                addProviderTokens(prov, ev.totalTokens, to: &hourly[hr])
 
                 let mk = "\(prov)|\(ev.model)"
                 var me = byModel[mk] ?? (prov, ev.model, UsageBucket())
                 me.bucket.add(ev, cost: cost, savings: savings)
                 byModel[mk] = me
 
-                var pe = byProject[item.project] ?? (item.projectPath, [], 0, 0, UsageBucket())
+                var pe = byProject[item.project] ?? (item.projectPath, [], 0, 0, [:], UsageBucket())
                 if pe.path.isEmpty { pe.path = item.projectPath }
                 pe.provs.insert(prov)
                 if prov == "codex" { pe.codex += ev.totalTokens }
+                pe.provTok[prov, default: 0] += ev.totalTokens
                 pe.bucket.add(ev, cost: cost, savings: savings)
                 byProject[item.project] = pe
 
@@ -2039,8 +2766,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
             if sb.calls > 0 {
                 byProject[item.project]?.sessions += 1
                 let matchesProject = (projectFilter == nil || projectFilter!.isEmpty || item.project == projectFilter!)
+                let matchesBranch = (branchFilter == nil || branchFilter!.isEmpty || item.gitBranch == branchFilter!)
                 let matchesSubDrill = (!hasSubDrill || drillFilteredSB.calls > 0)
-                if matchesProject && matchesSubDrill {
+                if matchesProject && matchesBranch && matchesSubDrill {
                     let rowBucket = hasSubDrill ? drillFilteredSB : sb
                     let mainModel = modelTok.max(by: { $0.value < $1.value })?.key ?? item.parsed.defaultModel
                     let isAuto = Self.isAutomatedSession(isSubagent: item.isSubagent, project: item.project, title: item.title, model: mainModel)
@@ -2078,9 +2806,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
             }
         }
 
-        let projects = byProject.map { ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >), sessionCount: $0.value.sessions, codexTokens: $0.value.codex, bucket: $0.value.bucket) }
+        let projects = byProject.map { ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >), sessionCount: $0.value.sessions, codexTokens: $0.value.codex, providerTokens: $0.value.provTok, bucket: $0.value.bucket) }
             .sorted { $0.totalTokens > $1.totalTokens }
-        let todayProjects = byTodayProject.map { ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >), sessionCount: $0.value.sessions.count, codexTokens: $0.value.codex, bucket: $0.value.bucket) }
+        let todayProjects = byTodayProject.map { ProjectRow(project: $0.key, projectPath: $0.value.path, providers: $0.value.provs.sorted(by: >), sessionCount: $0.value.sessions.count, codexTokens: $0.value.codex, providerTokens: $0.value.provTok, bucket: $0.value.bucket) }
             .sorted { $0.totalTokens > $1.totalTokens }
         let models = byModel.values.map { ModelRow(provider: $0.prov, model: $0.model, bucket: $0.bucket) }
             .sorted { $0.totalTokens > $1.totalTokens }
@@ -2110,8 +2838,9 @@ final class UsageCollectorEngine: @unchecked Sendable {
             elapsedMs: scanResult.elapsedMs + (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
             matchedSessions: sessionRows.count,
             summary: summary, today: todayB, last7Days: d7, last30Days: d30,
-            codexBucket: codexB, agyBucket: agyB,
+            codexBucket: codexB, agyBucket: agyB, claudeBucket: claudeB, geminiCLIBucket: geminiCLIB,
             codexSessionCount: codexSessions, agySessionCount: agySessions,
+            claudeSessionCount: claudeSessions, geminiCLISessionCount: geminiCLISessions,
             devices: devices,
             rateLimit: scanResult.rateLimit,
             quotaEstimate: scanResult.quotaEstimate,

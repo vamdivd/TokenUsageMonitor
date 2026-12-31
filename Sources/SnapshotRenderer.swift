@@ -221,11 +221,15 @@ enum SnapshotRenderer {
         // Also render an in-memory multi-device preview (never persisted to disk) to verify sidebar device filter & 3-segment quota ring
         let nowEp = Date().timeIntervalSince1970
         let hourEp = Int64(floor(nowEp / 3600.0)) * 3600 - 7200
-        let mockSessions: [SyncedSessionSummary] = (0..<12).map { idx -> SyncedSessionSummary in
+        let mockSessions: [SyncedSessionSummary] = (0..<14).map { idx -> SyncedSessionSummary in
             let isCx = idx < 8
-            let isPartner = idx >= 10
+            let isClaude = idx >= 12
+            let isPartner = idx >= 10 && idx < 12
+            let mockProvider = isCx ? "codex" : (isClaude ? "claude" : "antigravity")
+            let mockTag = isCx ? "codex" : (isClaude ? "claude-code" : "agy-desktop")
             let mockModel: String = {
                 if isCx { return "gpt-6.3-astra" }
+                if isClaude { return "claude-sonnet-4" }
                 return isPartner ? "claude-sonnet-5-5" : "gemini-4-carbon-high"
             }()
             let bucket = SyncedHourBucket(
@@ -234,13 +238,13 @@ enum SnapshotRenderer {
                 calls: isCx ? 25 : 8,
                 uncachedInput: isCx ? 180_000 : 35_000,
                 cacheRead: isCx ? 13_800_000 : 1_200_000,
-                cacheWrite: 0,
+                cacheWrite: isClaude ? 45_000 : 0,
                 output: isCx ? 42_000 : 18_000,
                 reasoning: isCx ? 8_000 : 0
             )
             return SyncedSessionSummary(
-                provider: isCx ? "codex" : "antigravity",
-                sourceTag: isCx ? "codex" : "agy-desktop",
+                provider: mockProvider,
+                sourceTag: mockTag,
                 sessionId: "peer-mock-\(idx)",
                 title: "Remote Session Demo #\(idx + 1)",
                 project: "demo-workspace",
@@ -248,7 +252,7 @@ enum SnapshotRenderer {
                 gitBranch: "main",
                 isSubagent: false,
                 peakContextTokens: 210_000,
-                contextWindow: isCx ? 272_000 : 1_000_000,
+                contextWindow: isCx ? 272_000 : (isClaude ? 200_000 : 1_000_000),
                 updatedAtEpoch: nowEp - Double(idx * 1200),
                 hourlyBuckets: [bucket]
             )

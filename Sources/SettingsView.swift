@@ -32,7 +32,7 @@ struct SettingsView: View {
             case .data: data
             }
         }
-        .frame(width: 550, height: min(660, (NSScreen.main?.visibleFrame.height ?? 800) - 100))
+        .frame(width: 550, height: min(710, (NSScreen.main?.visibleFrame.height ?? 820) - 90))
         .environment(\.locale, Locale(identifier: "zh_CN"))
     }
 
@@ -174,20 +174,39 @@ struct SettingsView: View {
                         .help("重新读取全部本机日志并重建解析缓存，保留原始日志和额度历史。")
                 }
             }
-            Section("数据来源") {
+            Section {
                 LabeledContent("Codex") {
-                    Text(UsageCollectorEngine.codexHome).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    let rawCodex = UsageCollectorEngine.codexHome
+                    let home = NSHomeDirectory()
+                    let displayCodex = rawCodex.hasPrefix(home) ? "~" + rawCodex.dropFirst(home.count) : rawCodex
+                    Text(displayCodex).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }
                 LabeledContent("Antigravity") {
                     Text("~/.gemini/antigravity").foregroundStyle(.secondary)
                 }
+                Toggle("采集 Claude Code 本地会话 (~/.claude)", isOn: $store.monitorClaudeCode)
+                    .toggleStyle(.switch)
+                Toggle("采集 Gemini CLI 本地会话 (~/.gemini/tmp)", isOn: $store.monitorGeminiCLI)
+                    .toggleStyle(.switch)
+            } header: {
+                Text("数据来源")
+            } footer: {
+                Text("Claude Code 与 Gemini CLI 仅统计 Token、缓存与等效成本，不混入 Codex 或 Antigravity 的共享额度校准。")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
             Section("单价与导出") {
                 LabeledContent("参考单价") {
                     Button("编辑 pricing.json…") { store.openPricingFile() }
                 }
-                LabeledContent("导出") {
-                    Button("导出 JSON…") { store.exportJSON() }
+                LabeledContent("导出与报表") {
+                    Menu("导出数据…") {
+                        ForEach(UsageExportFormat.allCases) { fmt in
+                            Button(fmt.label) { store.exportData(fmt) }
+                        }
+                        Divider()
+                        Button("复制 Markdown 摘要到剪贴板") { store.copyMarkdownSummary() }
+                    }
+                    .fixedSize()
                 }
             }
         }

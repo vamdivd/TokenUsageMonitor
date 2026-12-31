@@ -42,6 +42,29 @@ struct DashboardView: View {
                 }
             }
             ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    if store.page == .quotaHistory {
+                        Button("导出额度历史 JSON…") {
+                            store.exportQuotaHistory()
+                        }
+                        .disabled(store.visibleCycles.isEmpty)
+                    } else {
+                        ForEach(UsageExportFormat.allCases) { fmt in
+                            Button(fmt.label) {
+                                store.exportData(fmt)
+                            }
+                        }
+                        Divider()
+                        Button("复制 Markdown 统计摘要") {
+                            store.copyMarkdownSummary()
+                        }
+                    }
+                } label: {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                }
+                .help("导出当前筛选视图数据或复制 Markdown 摘要 (⇧⌘E)")
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     store.refreshAndSync()
                 } label: {
@@ -76,7 +99,7 @@ private struct DashboardSearch: ViewModifier {
         if store.page == .quotaHistory {
             content
         } else {
-            content.searchable(text: $store.search, placement: .toolbar, prompt: "搜索项目或会话")
+            content.searchable(text: $store.search, placement: .toolbar, prompt: "搜索项目、会话、分支、模型或 ID")
         }
     }
 }
@@ -109,6 +132,8 @@ struct SidebarView: View {
     var body: some View {
         let cxCount = store.snapshot?.codexSessionCount ?? 0
         let agCount = store.snapshot?.agySessionCount ?? 0
+        let clCount = store.snapshot?.claudeSessionCount ?? 0
+        let gmCount = store.snapshot?.geminiCLISessionCount ?? 0
         let devices = store.snapshot?.devices ?? []
 
         ScrollView {
@@ -134,7 +159,7 @@ struct SidebarView: View {
                     .matchedGeometryEffect(id: p, in: pages)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                filters(devices: devices, cxCount: cxCount, agCount: agCount)
+                filters(devices: devices, cxCount: cxCount, agCount: agCount, clCount: clCount, gmCount: gmCount)
             }
             .background {
                 marker(store.page ?? .overview, in: pages)
@@ -167,13 +192,21 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func filters(devices: [DeviceSummaryItem], cxCount: Int, agCount: Int) -> some View {
+    private func filters(devices: [DeviceSummaryItem], cxCount: Int, agCount: Int, clCount: Int, gmCount: Int) -> some View {
+        let showClaude = store.monitorClaudeCode && (clCount > 0 || (store.overview?.claudeSessionCount ?? 0) > 0 || store.providerFilter == .claude)
+        let showGeminiCLI = store.monitorGeminiCLI && (gmCount > 0 || (store.overview?.geminiCLISessionCount ?? 0) > 0 || store.providerFilter == .geminiCLI)
         if store.page != .quotaHistory {
             groupTitle("来源")
             Group {
-                sourceFilterRow(filter: .all, name: "全部来源", subName: nil, dotColor: nil, count: cxCount + agCount)
+                sourceFilterRow(filter: .all, name: "全部来源", subName: nil, dotColor: nil, count: cxCount + agCount + clCount + gmCount)
                 sourceFilterRow(filter: .codex, name: "Codex", subName: "OpenAI", dotColor: Palette.codex, count: cxCount)
                 sourceFilterRow(filter: .antigravity, name: "Antigravity", subName: "Google", dotColor: Palette.agy, count: agCount)
+                if showClaude {
+                    sourceFilterRow(filter: .claude, name: "Claude Code", subName: "Anthropic", dotColor: Palette.claude, count: clCount)
+                }
+                if showGeminiCLI {
+                    sourceFilterRow(filter: .geminiCLI, name: "Gemini CLI", subName: "Google", dotColor: Palette.geminiCLI, count: gmCount)
+                }
             }
             if devices.count > 1 || store.deviceFilter != "all" {
                 groupTitle("设备")
@@ -490,7 +523,8 @@ struct OverviewContent: View {
 
     private var emptyOverview: some View {
         let filtered = !store.search.isEmpty || store.providerFilter != .all || store.deviceFilter != "all" ||
-            store.projectFilter != nil || store.dayFilter != nil || store.hourFilter != nil || store.modelFilter != nil
+            store.projectFilter != nil || store.branchFilter != nil || store.dayFilter != nil ||
+            store.hourFilter != nil || store.modelFilter != nil
         return ContentUnavailableView {
             Label(filtered ? "没有匹配的会话" : "这段时间还没有用量", systemImage: filtered ? "magnifyingglass" : "chart.bar")
         } description: {
@@ -564,22 +598,53 @@ struct OverviewContent: View {
         let value: Double
     }
 
+    private var hasClaudeSeries: Bool {
+        snap.claudeBucket.totalTokens > 0 || snap.claudeSessionCount > 0 || store.providerFilter == .claude
+    }
+
+    private var hasGeminiCLISeries: Bool {
+        snap.geminiCLIBucket.totalTokens > 0 || snap.geminiCLISessionCount > 0 || store.providerFilter == .geminiCLI
+    }
+
+    private var activeProviderScale: (domain: [String], range: [Color]) {
+        var dom = ["Codex", "Antigravity"]
+        var rng = [Palette.codex, Palette.agy]
+        if hasClaudeSeries {
+            dom.append("Claude Code")
+            rng.append(Palette.claude)
+        }
+        if hasGeminiCLISeries {
+            dom.append("Gemini CLI")
+            rng.append(Palette.geminiCLI)
+        }
+        return (dom, rng)
+    }
+
     private var chartScaleConfig: (domain: [String], range: [Color]) {
         switch store.chartMode {
-        case .provider: return (Palette.providerDomain, Palette.providerRange)
+        case .provider: return activeProviderScale
         case .tokenType: return (Palette.typeDomain, Palette.typeRange)
         case .nonCached: return (Palette.nonCachedDomain, Palette.nonCachedRange)
         }
     }
 
     private var segments: [Seg] {
-        snap.dailySeries.flatMap { d -> [Seg] in
+        let incClaude = hasClaudeSeries
+        let incGemCLI = hasGeminiCLISeries
+        return snap.dailySeries.flatMap { d -> [Seg] in
             switch store.chartMode {
             case .provider:
-                return [
+                var rows = [
                     Seg(id: d.dateString + "c", date: d.date, series: "Codex", value: Double(d.codexTokens)),
                     Seg(id: d.dateString + "a", date: d.date, series: "Antigravity", value: Double(d.agyTokens))
                 ]
+                if incClaude {
+                    rows.append(Seg(id: d.dateString + "cl", date: d.date, series: "Claude Code", value: Double(d.claudeTokens)))
+                }
+                if incGemCLI {
+                    rows.append(Seg(id: d.dateString + "gm", date: d.date, series: "Gemini CLI", value: Double(d.geminiCLITokens)))
+                }
+                return rows
             case .tokenType:
                 return [
                     Seg(id: d.dateString + "r", date: d.date, series: "缓存读取", value: Double(d.bucket.cacheRead + d.bucket.cacheWrite)),
@@ -596,14 +661,23 @@ struct OverviewContent: View {
     }
 
     private var hourSegments: [HourSeg] {
-        snap.hourly.flatMap { h -> [HourSeg] in
+        let incClaude = hasClaudeSeries
+        let incGemCLI = hasGeminiCLISeries
+        return snap.hourly.flatMap { h -> [HourSeg] in
             let k = String(h.hour)
             switch store.chartMode {
             case .provider:
-                return [
+                var rows = [
                     HourSeg(id: k + "c", hourKey: k, hour: h.hour, series: "Codex", value: Double(h.codexTokens)),
                     HourSeg(id: k + "a", hourKey: k, hour: h.hour, series: "Antigravity", value: Double(h.agyTokens))
                 ]
+                if incClaude {
+                    rows.append(HourSeg(id: k + "cl", hourKey: k, hour: h.hour, series: "Claude Code", value: Double(h.claudeTokens)))
+                }
+                if incGemCLI {
+                    rows.append(HourSeg(id: k + "gm", hourKey: k, hour: h.hour, series: "Gemini CLI", value: Double(h.geminiCLITokens)))
+                }
+                return rows
             case .tokenType:
                 return [
                     HourSeg(id: k + "r", hourKey: k, hour: h.hour, series: "缓存读取", value: Double(h.bucket.cacheRead + h.bucket.cacheWrite)),
@@ -1012,7 +1086,15 @@ struct OverviewContent: View {
 
     private var sourceCard: some View {
         if store.providerFilter != .all {
-            let companyName = store.providerFilter == .codex ? "OpenAI" : "Google"
+            let companyName: String = {
+                switch store.providerFilter {
+                case .codex: return "OpenAI"
+                case .antigravity: return "Antigravity"
+                case .claude: return "Claude Code"
+                case .geminiCLI: return "Gemini CLI"
+                case .all: return "全部"
+                }
+            }()
             let topMods = Array(snap.models.prefix(3))
             let restTok = snap.models.dropFirst(3).reduce(Int64(0)) { $0 + $1.totalTokens }
             var items: [(name: String, tokens: Int64, color: Color, drillModel: String?)] = topMods.enumerated().map { idx, m in
@@ -1080,50 +1162,81 @@ struct OverviewContent: View {
             )
         }
 
-        let cx = snap.codexBucket.totalTokens, ag = snap.agyBucket.totalTokens
-        let total = max(1, cx + ag)
-        let items: [(String, Int64, Color, ProviderFilter)] = [
-            ("OpenAI · Codex", cx, Palette.codex, .codex),
-            ("Google · Antigravity", ag, Palette.agy, .antigravity)
+        let cx = snap.codexBucket.totalTokens
+        let ag = snap.agyBucket.totalTokens
+        let cl = snap.claudeBucket.totalTokens
+        let gm = snap.geminiCLIBucket.totalTokens
+        let total = max(1, cx + ag + cl + gm)
+        var items: [(String, Int64, Color, ProviderFilter, Int)] = [
+            ("OpenAI · Codex", cx, Palette.codex, .codex, snap.codexSessionCount),
+            ("Google · Antigravity", ag, Palette.agy, .antigravity, snap.agySessionCount)
         ]
+        if hasClaudeSeries {
+            items.append(("Anthropic · Claude Code", cl, Palette.claude, .claude, snap.claudeSessionCount))
+        }
+        if hasGeminiCLISeries {
+            items.append(("Google · Gemini CLI", gm, Palette.geminiCLI, .geminiCLI, snap.geminiCLISessionCount))
+        }
+        let compactRows = items.count > 2
+        let sessionSummary = items.map { item -> String in
+            let short = item.3.label
+            return "\(short) \(item.4)"
+        }.joined(separator: " · ") + " 个会话"
+
         return AnyView(
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: compactRows ? 10 : 14) {
                 CardHeader(title: "来源占比")
                 HStack(spacing: 18) {
                     Chart {
                         ForEach(items, id: \.0) { item in
-                            SectorMark(angle: .value("Token", Double(item.1)), innerRadius: .ratio(0.66), angularInset: 1.5)
+                            SectorMark(angle: .value("Token", Double(max(0, item.1))), innerRadius: .ratio(0.66), angularInset: 1.5)
                                 .cornerRadius(3)
                                 .foregroundStyle(item.2)
                         }
                     }
                     .frame(width: 92, height: 92)
 
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: compactRows ? 6 : 10) {
                         ForEach(items, id: \.0) { item in
                             Button {
                                 store.providerFilter = item.3
                             } label: {
-                                VStack(alignment: .leading, spacing: 2) {
+                                if compactRows {
                                     HStack(spacing: 6) {
-                                        Dot(color: item.2, size: 7)
-                                        Text(item.0).font(.system(size: 12))
+                                        Dot(color: item.2, size: 6.5)
+                                        Text(item.0)
+                                            .font(.system(size: 11.5))
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Text("\(Formatters.tokens(item.1)) · \(Formatters.percent(Double(item.1) / Double(total) * 100, digits: 0))")
+                                            .font(.system(size: 11))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
                                     }
-                                    Text("\(Formatters.tokens(item.1)) · \(Formatters.percent(Double(item.1) / Double(total) * 100))")
-                                        .font(.system(size: 11))
-                                        .monospacedDigit()
-                                        .foregroundStyle(.secondary)
+                                    .contentShape(Rectangle())
+                                } else {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Dot(color: item.2, size: 7)
+                                            Text(item.0).font(.system(size: 12))
+                                        }
+                                        Text("\(Formatters.tokens(item.1)) · \(Formatters.percent(Double(item.1) / Double(total) * 100))")
+                                            .font(.system(size: 11))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                     }
                 }
                 Spacer(minLength: 0)
-                Text("OpenAI \(snap.codexSessionCount) 个会话 · Google \(snap.agySessionCount) 个会话")
+                Text(sessionSummary)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .frame(maxHeight: .infinity, alignment: .top)
             .card()
@@ -1184,6 +1297,9 @@ struct OverviewContent: View {
     private var hourlyCard: some View {
         let peak = snap.hourly.max(by: { $0.total < $1.total })
         let peakText = (peak?.total ?? 0) > 0 ? "高峰 \(peak!.hour):00–\(peak!.hour + 1):00" : "暂无数据"
+        let incClaude = hasClaudeSeries
+        let incGemCLI = hasGeminiCLISeries
+        let scale = activeProviderScale
         return VStack(alignment: .leading, spacing: 14) {
             CardHeader(title: "活跃时段", subtitle: peakText)
             Chart {
@@ -1194,9 +1310,19 @@ struct OverviewContent: View {
                     BarMark(x: .value("时", String(h.hour)), y: .value("Token", Double(h.agyTokens)), width: .ratio(0.72))
                         .foregroundStyle(by: .value("来源", "Antigravity"))
                         .cornerRadius(1.5)
+                    if incClaude {
+                        BarMark(x: .value("时", String(h.hour)), y: .value("Token", Double(h.claudeTokens)), width: .ratio(0.72))
+                            .foregroundStyle(by: .value("来源", "Claude Code"))
+                            .cornerRadius(1.5)
+                    }
+                    if incGemCLI {
+                        BarMark(x: .value("时", String(h.hour)), y: .value("Token", Double(h.geminiCLITokens)), width: .ratio(0.72))
+                            .foregroundStyle(by: .value("来源", "Gemini CLI"))
+                            .cornerRadius(1.5)
+                    }
                 }
             }
-            .chartForegroundStyleScale(domain: Palette.providerDomain, range: Palette.providerRange)
+            .chartForegroundStyleScale(domain: scale.domain, range: scale.range)
             .chartLegend(.hidden)
             .chartYAxis(.hidden)
             .chartXAxis {
@@ -1243,7 +1369,7 @@ struct OverviewContent: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                             ProviderDots(providers: p.providers)
-                                .frame(width: 24, alignment: .trailing)
+                                .frame(width: 40, alignment: .trailing)
 
                             InlineBar(ratio: Double(p.totalTokens) / maxTok, color: Palette.provider(p.dominantProvider).opacity(0.85), height: 5)
                                 .frame(width: 170)
@@ -1306,7 +1432,13 @@ struct HourTooltip: View {
                 .font(.system(size: 16, weight: .semibold, design: .rounded))
                 .monospacedDigit()
             row("OpenAI", Palette.codex, bin.codexTokens)
-            row("Google", Palette.agy, bin.agyTokens)
+            row("Antigravity", Palette.agy, bin.agyTokens)
+            if bin.claudeTokens > 0 {
+                row("Claude Code", Palette.claude, bin.claudeTokens)
+            }
+            if bin.geminiCLITokens > 0 {
+                row("Gemini CLI", Palette.geminiCLI, bin.geminiCLITokens)
+            }
 
             if let onDrillDown, bin.bucket.calls > 0 {
                 Divider().opacity(0.6)
@@ -1372,7 +1504,13 @@ struct DayTooltip: View {
                 .font(.system(size: 16, weight: .semibold, design: .rounded))
                 .monospacedDigit()
             row("OpenAI", Palette.codex, point.codexTokens)
-            row("Google", Palette.agy, point.agyTokens)
+            row("Antigravity", Palette.agy, point.agyTokens)
+            if point.claudeTokens > 0 {
+                row("Claude Code", Palette.claude, point.claudeTokens)
+            }
+            if point.geminiCLITokens > 0 {
+                row("Gemini CLI", Palette.geminiCLI, point.geminiCLITokens)
+            }
 
             if let onDrillDown, point.bucket.calls > 0 {
                 Divider().opacity(0.6)
@@ -1447,7 +1585,7 @@ struct ProjectsPage: View {
                     .width(min: 108, ideal: 128)
 
                     TableColumn("来源", value: \.providerKey) { r in ProviderDots(providers: r.providers) }
-                        .width(45)
+                        .width(54)
 
                     TableColumn("会话", value: \.sessionCount) { r in
                         Text("\(r.sessionCount)").monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
@@ -1519,6 +1657,7 @@ struct SessionsPage: View {
         let rows = (store.snapshot?.sessions ?? []).sorted(using: store.sessionSort)
         let autoCount = store.snapshot?.automatedSessionCount ?? 0
         let hasDrillFilter = (store.projectFilter != nil && !store.projectFilter!.isEmpty)
+            || (store.branchFilter != nil && !store.branchFilter!.isEmpty)
             || store.dayFilter != nil
             || store.hourFilter != nil
             || (store.modelFilter != nil && !store.modelFilter!.isEmpty)
@@ -1537,6 +1676,9 @@ struct SessionsPage: View {
 
                         if let pf = store.projectFilter, !pf.isEmpty {
                             filterPill(label: "项目：\(pf)") { store.projectFilter = nil }
+                        }
+                        if let bf = store.branchFilter, !bf.isEmpty {
+                            filterPill(label: "分支：\(bf)") { store.branchFilter = nil }
                         }
                         if let df = store.dayFilter {
                             filterPill(label: "日期：\(Formatters.monthDay.string(from: df))") {
@@ -1684,6 +1826,16 @@ struct SessionsPage: View {
                 Button("只看项目「\(row.project)」") {
                     store.projectFilter = row.project
                 }
+                if !row.primaryModel.isEmpty {
+                    Button("只看模型「\(row.primaryModel)」") {
+                        store.modelFilter = row.primaryModel
+                    }
+                }
+                if !row.gitBranch.isEmpty {
+                    Button("只看分支「\(row.gitBranch)」") {
+                        store.branchFilter = row.gitBranch
+                    }
+                }
                 Divider()
                 Button("复制会话标题") {
                     NSPasteboard.general.clearContents()
@@ -1741,10 +1893,29 @@ struct SessionInspectorPane: View {
     @ObservedObject var store: UsageStore
     let session: SessionRow
 
+    @ViewState private var hoveredStep: Int?
+    @ViewState private var pinnedStep: Int?
+
+    private func topSpikeSteps(in steps: [SessionStepPoint]) -> [SessionStepPoint] {
+        guard session.isLocalDevice, steps.count >= 3 else { return [] }
+        let ranked = steps.sorted { a, b in
+            let aJump = max(0, a.contextDelta)
+            let bJump = max(0, b.contextDelta)
+            if aJump != bJump { return aJump > bJump }
+            if a.costUSD != b.costUSD { return a.costUSD > b.costUSD }
+            return a.uncachedInput > b.uncachedInput
+        }
+        return Array(ranked.filter { $0.contextDelta > 0 || $0.costUSD >= 0.01 || $0.uncachedInput > 0 }.prefix(3))
+    }
+
     var body: some View {
         let steps = store.inspectedSessionSteps
+        let speedTotals = store.inspectedSessionSpeed
         let accent = Palette.provider(session.provider)
         let warnThreshold: Double? = session.contextWindow > 0 ? Double(session.contextWindow) * 0.8 : nil
+        let activeStepNum = hoveredStep ?? pinnedStep
+        let activeStep = activeStepNum.flatMap { num in steps.first(where: { $0.step == num }) }
+        let spikes = topSpikeSteps(in: steps)
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -1756,7 +1927,13 @@ struct SessionInspectorPane: View {
                         Text(session.title)
                             .font(.system(size: 13.5, weight: .semibold))
                             .lineLimit(2)
-                        Text("\(session.project) · \(Palette.sourceName(session.sourceTag)) · \(session.deviceName)")
+                        let metaParts = [
+                            session.project,
+                            session.gitBranch,
+                            Palette.sourceName(session.sourceTag),
+                            session.deviceName
+                        ].filter { !$0.isEmpty }
+                        Text(metaParts.joined(separator: " · "))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1804,105 +1981,20 @@ struct SessionInspectorPane: View {
                 }
 
                 // Context Growth Chart
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(session.isLocalDevice ? "上下文体积增长曲线" : "单次上下文体积趋势（按小时均值）")
-                            .font(.system(size: 12, weight: .semibold))
-                        Spacer()
-                        Text(session.isLocalDevice
-                             ? (steps.count > 1 ? "共 \(steps.count) 步" : "单步记录")
-                             : "共 \(steps.count) 个活跃小时")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                    }
+                contextGrowthSection(
+                    steps: steps,
+                    activeStep: activeStep,
+                    warnThreshold: warnThreshold,
+                    accent: accent
+                )
 
-                    if steps.count >= 2 {
-                        Chart {
-                            ForEach(steps) { pt in
-                                AreaMark(
-                                    x: .value("步", pt.step),
-                                    y: .value("上下文", Double(pt.contextTokens))
-                                )
-                                .foregroundStyle(
-                                    LinearGradient(
-                                        colors: [accent.opacity(0.28), accent.opacity(0.03)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                                .interpolationMethod(.catmullRom)
-
-                                LineMark(
-                                    x: .value("步", pt.step),
-                                    y: .value("上下文", Double(pt.contextTokens))
-                                )
-                                .foregroundStyle(accent)
-                                .lineStyle(StrokeStyle(lineWidth: 2))
-                                .interpolationMethod(.catmullRom)
-                            }
-
-                            if let th = warnThreshold, session.peakContextRatio >= 0.55 {
-                                RuleMark(y: .value("警戒线", th))
-                                    .foregroundStyle(Color(nsColor: .systemOrange).opacity(0.75))
-                                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                            }
-                        }
-                        .chartYAxis {
-                            AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { v in
-                                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                                    .foregroundStyle(Color.primary.opacity(0.10))
-                                AxisValueLabel {
-                                    if let d = v.as(Double.self) {
-                                        Text(Formatters.compactTokens(Int64(d)))
-                                            .font(.system(size: 9.5))
-                                            .monospacedDigit()
-                                    }
-                                }
-                            }
-                        }
-                        .chartXAxis {
-                            AxisMarks(values: .automatic(desiredCount: 4)) { v in
-                                AxisValueLabel {
-                                    if let s = v.as(Int.self) {
-                                        Text("#\(s)")
-                                            .font(.system(size: 9.5))
-                                            .monospacedDigit()
-                                    }
-                                }
-                            }
-                        }
-                        .frame(height: 148)
-                    } else {
-                        InlineBar(ratio: max(0.08, session.peakContextRatio), color: accent, height: 6)
-                            .padding(.vertical, 6)
-                    }
-
-                    Text(diagnosisText(stepCount: steps.count))
-                        .font(.system(size: 11))
-                        .foregroundStyle(session.peakContextRatio >= 0.78 ? Color(nsColor: .systemOrange) : .secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                // Top Context Spike / High-Cost Steps
+                if !spikes.isEmpty {
+                    spikeStepsSection(spikes: spikes, accent: accent)
                 }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.035)))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.07)))
 
-                // Token structure breakdown
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Token 构成明细")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    detailKV("缓存读取", Formatters.tokens(session.bucket.cacheRead))
-                    if session.bucket.cacheWrite > 0 {
-                        detailKV("缓存写入", Formatters.tokens(session.bucket.cacheWrite))
-                    }
-                    detailKV("新增输入", Formatters.tokens(session.bucket.uncachedInput))
-                    detailKV("模型输出", Formatters.tokens(session.bucket.output))
-                    if session.bucket.reasoning > 0 {
-                        detailKV("思维链推理", Formatters.tokens(session.bucket.reasoning))
-                    }
-                }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.035)))
+                // Token structure & speed breakdown
+                tokenBreakdownSection(speedTotals: speedTotals)
 
                 // Quick actions
                 HStack(spacing: 8) {
@@ -1929,6 +2021,322 @@ struct SessionInspectorPane: View {
             .padding(16)
         }
         .background(Color.primary.opacity(0.015))
+        .onChange(of: session.id) { _, _ in
+            hoveredStep = nil
+            pinnedStep = nil
+        }
+    }
+
+    @ViewBuilder
+    private func contextGrowthSection(
+        steps: [SessionStepPoint],
+        activeStep: SessionStepPoint?,
+        warnThreshold: Double?,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(session.isLocalDevice ? "上下文体积增长曲线" : "单次上下文体积趋势（按小时均值）")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                if pinnedStep != nil {
+                    Button {
+                        pinnedStep = nil
+                        hoveredStep = nil
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "pin.slash.fill")
+                            Text("取消锁定")
+                        }
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Palette.action)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    let countText = session.isLocalDevice
+                        ? (steps.count > 1 ? "共 \(steps.count) 步" : "单步记录")
+                        : "共 \(steps.count) 个活跃小时"
+                    Text(countText)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let pt = activeStep {
+                let deltaSign = pt.contextDelta >= 0 ? "+" : "-"
+                let deltaText = "\(deltaSign)\(Formatters.tokens(abs(pt.contextDelta)))"
+                let stepDetail = "上下文 \(Formatters.tokens(pt.contextTokens)) (\(deltaText)) · 新增 \(Formatters.tokens(pt.uncachedInput)) · 缓存 \(Formatters.tokens(pt.cacheRead)) · 输出 \(Formatters.tokens(pt.output))"
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        if pinnedStep == pt.step {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 8.5))
+                                .foregroundStyle(Palette.action)
+                        }
+                        Text("#\(pt.step) · \(Formatters.timeOnly.string(from: pt.timestamp))")
+                            .fontWeight(.semibold)
+                        Text(pt.model)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(Formatters.usd(pt.costUSD))
+                            .fontWeight(.medium)
+                            .foregroundStyle(accent)
+                    }
+                    Text(stepDetail)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+                .font(.system(size: 10.5))
+                .monospacedDigit()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(accent.opacity(0.09)))
+            }
+
+            if steps.count >= 2 {
+                Chart {
+                    ForEach(steps) { pt in
+                        AreaMark(
+                            x: .value("步", pt.step),
+                            y: .value("上下文", Double(pt.contextTokens))
+                        )
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [accent.opacity(0.28), accent.opacity(0.03)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .interpolationMethod(.catmullRom)
+
+                        LineMark(
+                            x: .value("步", pt.step),
+                            y: .value("上下文", Double(pt.contextTokens))
+                        )
+                        .foregroundStyle(accent)
+                        .lineStyle(StrokeStyle(lineWidth: 2))
+                        .interpolationMethod(.catmullRom)
+                    }
+
+                    if let pt = activeStep {
+                        RuleMark(x: .value("步", pt.step))
+                            .foregroundStyle(accent.opacity(0.45))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                        PointMark(
+                            x: .value("步", pt.step),
+                            y: .value("上下文", Double(pt.contextTokens))
+                        )
+                        .foregroundStyle(accent)
+                        .symbolSize(48)
+                    }
+
+                    if let th = warnThreshold, session.peakContextRatio >= 0.55 {
+                        RuleMark(y: .value("警戒线", th))
+                            .foregroundStyle(Color(nsColor: .systemOrange).opacity(0.75))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    }
+                }
+                .chartOverlay { proxy in
+                    GeometryReader { geo in
+                        Rectangle().fill(Color.clear).contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let loc):
+                                    hoveredStep = resolveStep(at: loc, totalSteps: steps.count, proxy: proxy, geo: geo)
+                                case .ended:
+                                    hoveredStep = nil
+                                }
+                            }
+                            .gesture(
+                                SpatialTapGesture().onEnded { val in
+                                    guard let target = resolveStep(at: val.location, totalSteps: steps.count, proxy: proxy, geo: geo) else {
+                                        pinnedStep = nil
+                                        return
+                                    }
+                                    pinnedStep = (pinnedStep == target) ? nil : target
+                                }
+                            )
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { v in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                            .foregroundStyle(Color.primary.opacity(0.10))
+                        AxisValueLabel {
+                            if let d = v.as(Double.self) {
+                                Text(Formatters.compactTokens(Int64(d)))
+                                    .font(.system(size: 9.5))
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) { v in
+                        AxisValueLabel {
+                            if let s = v.as(Int.self) {
+                                Text("#\(s)")
+                                    .font(.system(size: 9.5))
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                }
+                .frame(height: 148)
+            } else {
+                InlineBar(ratio: max(0.08, session.peakContextRatio), color: accent, height: 6)
+                    .padding(.vertical, 6)
+            }
+
+            Text(diagnosisText(stepCount: steps.count))
+                .font(.system(size: 11))
+                .foregroundStyle(session.peakContextRatio >= 0.78 ? Color(nsColor: .systemOrange) : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.035)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.07)))
+    }
+
+    private func resolveStep(at location: CGPoint, totalSteps: Int, proxy: ChartProxy, geo: GeometryProxy) -> Int? {
+        guard totalSteps > 0, let pf = proxy.plotFrame else { return nil }
+        let rect = geo[pf]
+        guard rect.width > 0, rect.contains(location) else { return nil }
+        let relX = location.x - rect.minX
+        if let rawStep: Int = proxy.value(atX: relX) {
+            return max(1, min(totalSteps, rawStep))
+        }
+        let frac = max(0, min(1, relX / rect.width))
+        return max(1, min(totalSteps, Int((frac * CGFloat(max(1, totalSteps - 1))).rounded()) + 1))
+    }
+
+    private func spikeStepsSection(spikes: [SessionStepPoint], accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("上下文激增与高消耗步骤")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("点击定位曲线")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+            ForEach(spikes) { pt in
+                let selected = (pinnedStep == pt.step)
+                let jumpText = pt.contextDelta >= 0
+                    ? "+\(Formatters.tokens(pt.contextDelta))"
+                    : "-\(Formatters.tokens(abs(pt.contextDelta)))"
+                Button {
+                    pinnedStep = selected ? nil : pt.step
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("#\(pt.step)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(selected ? accent : .primary)
+                            .frame(width: 30, alignment: .leading)
+                        Text("上下文 \(jumpText)")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("· 新增 \(Formatters.tokens(pt.uncachedInput))")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(Formatters.usd(pt.costUSD))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .monospacedDigit()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                }
+                .buttonStyle(NavigationRowStyle(selected: selected))
+                .onHover { inside in
+                    if inside { hoveredStep = pt.step }
+                    else if hoveredStep == pt.step { hoveredStep = nil }
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.035)))
+    }
+
+    @ViewBuilder
+    private func tokenBreakdownSection(speedTotals: SpeedTotals?) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Token 构成明细")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+            let tot = Double(max(1, session.totalTokens))
+            breakdownRow("缓存读取", amount: session.bucket.cacheRead, ratio: Double(session.bucket.cacheRead) / tot, color: Palette.cache)
+            if session.bucket.cacheWrite > 0 {
+                breakdownRow("缓存写入", amount: session.bucket.cacheWrite, ratio: Double(session.bucket.cacheWrite) / tot, color: Palette.partner)
+            }
+            breakdownRow("新增输入", amount: session.bucket.uncachedInput, ratio: Double(session.bucket.uncachedInput) / tot, color: Palette.fresh)
+            breakdownRow("模型输出", amount: session.bucket.output, ratio: Double(session.bucket.output) / tot, color: Palette.output)
+            if session.bucket.reasoning > 0 {
+                let outShare = session.bucket.output > 0
+                    ? min(100.0, Double(session.bucket.reasoning) / Double(session.bucket.output) * 100.0)
+                    : 0.0
+                let shareText = "\(Formatters.tokens(session.bucket.reasoning)) · 占输出 \(Formatters.percent(outShare, digits: 0))"
+                HStack {
+                    Text("└ 思维链推理")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(shareText)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.035)))
+
+        if let speed = speedTotals, (speed.fastCalls > 0 || speed.standardTokens > 0 || speed.ultrafastTokens > 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Palette.codex)
+                    Text("Codex 速度模式与折算")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("快速占比 \(speed.fastLabel)")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Palette.codex)
+                }
+                detailKV("快速 / 标准 Token", "\(Formatters.tokens(speed.fastTokens)) / \(Formatters.tokens(speed.standardTokens))")
+                if let adj = speed.roundedAmount {
+                    detailKV("套餐折算用量", "\(Formatters.tokens(adj)) (\(speed.rule))")
+                }
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.codex.opacity(0.06)))
+        }
+    }
+
+    private func breakdownRow(_ label: String, amount: Int64, ratio: Double, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 54, alignment: .leading)
+            InlineBar(ratio: ratio, color: color, height: 4.5)
+            Text(Formatters.tokens(amount))
+                .font(.system(size: 11.5, weight: .medium))
+                .monospacedDigit()
+                .frame(width: 52, alignment: .trailing)
+            Text(Formatters.percent(ratio * 100, digits: 0))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+                .frame(width: 32, alignment: .trailing)
+        }
     }
 
     private var resolvedLocalPath: String? {

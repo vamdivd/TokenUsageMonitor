@@ -199,14 +199,20 @@ final class GistSyncService: @unchecked Sendable {
         "\(filePrefix)\(sanitizeDeviceId(deviceId)).json"
     }
 
+    private static let syncSecretRegex = try? NSRegularExpression(
+        pattern: #"(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*|(?:token|secret|password|apikey|api_key)\s*[:=]\s*[A-Za-z0-9._-]{12,})"#,
+        options: [.caseInsensitive]
+    )
+    private static let syncQueryRegex = try? NSRegularExpression(pattern: #"(\?[^\s#]+)"#)
+
     /// Redact any accidental credential-like substrings or URL query params in session titles before cloud sync.
-    private static func redactTitle(_ title: String) -> String {
+    static func redactTitle(_ title: String) -> String {
         var s = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let r = try? NSRegularExpression(pattern: #"(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})"#) {
+        if let r = syncSecretRegex {
             let range = NSRange(location: 0, length: (s as NSString).length)
             s = r.stringByReplacingMatches(in: s, range: range, withTemplate: "***")
         }
-        if let r = try? NSRegularExpression(pattern: #"(\?[^\s#]+)"#) {
+        if let r = syncQueryRegex {
             let range = NSRange(location: 0, length: (s as NSString).length)
             s = r.stringByReplacingMatches(in: s, range: range, withTemplate: "")
         }
